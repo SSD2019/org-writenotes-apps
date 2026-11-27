@@ -110,6 +110,7 @@ internal fun HybridNodeEditorPane(
     var showPropertiesDrawer by remember { mutableStateOf(false) }
     var isEditingTitle by remember { mutableStateOf(false) }
     var showPlanningDialog by remember { mutableStateOf<String?>(null) } // "scheduled", "deadline", or "tags"
+    var effortDialogMode by remember { mutableStateOf<String?>(null) } // "clockIn" or "edit"
     var editedTitle by remember(snapshot.nodeId, snapshot.header.title) {
         mutableStateOf(snapshot.header.title)
     }
@@ -454,6 +455,21 @@ internal fun HybridNodeEditorPane(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 )
 
+                val effortValue = snapshot.header.effort
+                val effortLabel = if (effortValue != null) "⏳ $effortValue" else "+ Effort"
+                Text(
+                    text = effortLabel,
+                    color = if (isEInk) Color.Black else (if (effortValue != null) Color(0xFF38BDF8) else Color(0xFF64748B)),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                        .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
+                        .clickable { effortDialogMode = "edit" }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+
                 ClockChip(
                     nodeId = snapshot.nodeId,
                     clockedIn = snapshot.header.clockedIn,
@@ -462,6 +478,8 @@ internal fun HybridNodeEditorPane(
                     onToggle = {
                         if (snapshot.header.clockedIn) {
                             syncClient.clockOut(snapshot.nodeId)
+                        } else if (snapshot.header.effort == null) {
+                            effortDialogMode = "clockIn"
                         } else {
                             syncClient.clockIn(snapshot.nodeId)
                         }
@@ -1374,6 +1392,85 @@ internal fun HybridNodeEditorPane(
                         }
                     }
                     TextButton(onClick = { showPlanningDialog = null }) {
+                        Text("Cancel")
+                    }
+                }
+            },
+            containerColor = if (isEInk) Color.White else Color(0xFF1E293B)
+        )
+    }
+
+    val activeEffortMode = effortDialogMode
+    if (activeEffortMode != null) {
+        var effortInput by remember(activeEffortMode, snapshot.nodeId) {
+            mutableStateOf(snapshot.header.effort ?: "")
+        }
+        val presets = listOf("0:05", "0:10", "0:15", "0:30", "0:45", "1:00", "1:30", "2:00")
+        AlertDialog(
+            onDismissRequest = { effortDialogMode = null },
+            title = {
+                Text(
+                    text = if (activeEffortMode == "clockIn") "Set Effort Estimate & Clock In" else "Set Effort Estimate",
+                    color = if (isEInk) Color.Black else Color.White
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = effortInput,
+                        onValueChange = { effortInput = it },
+                        label = { Text("Effort (e.g. 0:30, 1:00, 2h)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { preset ->
+                            FilterChip(
+                                selected = effortInput.trim() == preset,
+                                onClick = { effortInput = preset },
+                                label = { Text(preset, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                val trimmed = effortInput.trim()
+                Button(
+                    enabled = trimmed.isNotEmpty(),
+                    onClick = {
+                        if (activeEffortMode == "clockIn") {
+                            syncClient.clockIn(snapshot.nodeId, effort = trimmed)
+                        } else {
+                            syncClient.setProperty(snapshot.nodeId, "Effort", trimmed)
+                        }
+                        effortDialogMode = null
+                    }
+                ) {
+                    Text(if (activeEffortMode == "clockIn") "Set & Clock In" else "Save")
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (activeEffortMode == "clockIn") {
+                        TextButton(onClick = {
+                            syncClient.clockIn(snapshot.nodeId)
+                            effortDialogMode = null
+                        }) {
+                            Text("Skip & Clock In", color = if (isEInk) Color.Black else Color(0xFF94A3B8))
+                        }
+                    } else if (snapshot.header.effort != null) {
+                        TextButton(onClick = {
+                            syncClient.setProperty(snapshot.nodeId, "Effort", "")
+                            effortDialogMode = null
+                        }) {
+                            Text("Clear", color = if (isEInk) Color.Black else Color(0xFFF87171))
+                        }
+                    }
+                    TextButton(onClick = { effortDialogMode = null }) {
                         Text("Cancel")
                     }
                 }

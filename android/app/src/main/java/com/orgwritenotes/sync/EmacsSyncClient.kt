@@ -675,8 +675,11 @@ class EmacsSyncClient(
         }
     }
 
-    fun clockIn(nodeId: String) {
-        val params = JSONObject().apply { put("nodeId", nodeId) }
+    fun clockIn(nodeId: String, effort: String? = null) {
+        val params = JSONObject().apply {
+            put("nodeId", nodeId)
+            if (!effort.isNullOrBlank()) put("effort", effort.trim())
+        }
         sendRpc("node.clockIn", params, queueIfOffline = false) { result ->
             updateActiveSnapshot(result)
         }

@@ -119,7 +119,14 @@ data class OrgNodeHeader(
     val parentNodeId: String? = null,
     val clockedIn: Boolean = false,
     val clockedMinutes: Int = 0
-)
+) {
+    val effort: String?
+        get() = properties.entries
+            .firstOrNull { it.key.equals("Effort", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+}
 
 sealed class OrgBlock {
     abstract val blockId: String
