@@ -24,10 +24,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +52,9 @@ import com.orgwritenotes.ink.WriteCanvasBlockView
 import com.orgwritenotes.sync.EmacsSyncClient
 import java.io.ByteArrayInputStream
 import java.util.zip.GZIPInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Floating action strip for the zoomed sketch editor:
@@ -68,6 +74,7 @@ fun WriteExtrasBar(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isEInk = OnyxEInkBridge.isEInkDevice
     var showLayers by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
@@ -81,24 +88,32 @@ fun WriteExtrasBar(
         val view = canvas ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
         val appContext = context.applicationContext
-        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        Thread {
+        scope.launch {
             // Read and validate off the main thread; only a gzip-compressed SVG may replace the sketch.
-            val b64 = runCatching {
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("could not open file")
-                val head = GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readNBytes(4096) }
-                check(String(head, Charsets.UTF_8).contains("<svg")) { "not an SVG sketch" }
-                Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val b64 = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("could not open file")
+                    val headText = GZIPInputStream(ByteArrayInputStream(bytes)).use { gz ->
+                        val buf = ByteArray(4096)
+                        var total = 0
+                        while (total < buf.size) {
+                            val r = gz.read(buf, total, buf.size - total)
+                            if (r <= 0) break
+                            total += r
+                        }
+                        String(buf, 0, total, Charsets.UTF_8)
+                    }
+                    check(headText.contains("<svg")) { "not an SVG sketch" }
+                    Base64.encodeToString(bytes, Base64.NO_WRAP)
+                }
             }
-            mainHandler.post {
-                b64.onSuccess {
-                    view.loadFromBase64Svgz(it)
-                    syncClient.flushPendingInkCommit(nodeId, fileName, view.canvasWidthPx, view.canvasHeightPx, it)
-                    toast(context, "Imported sketch")
-                }.onFailure { toast(context, "Import failed: ${it.message}") }
-            }
-        }.start()
+            b64.onSuccess {
+                view.loadFromBase64Svgz(it)
+                syncClient.flushPendingInkCommit(nodeId, fileName, view.canvasWidthPx, view.canvasHeightPx, it)
+                toast(context, "Imported sketch")
+            }.onFailure { toast(context, "Import failed: ${it.message}") }
+        }
     }
 
     Row(
@@ -144,15 +159,40 @@ fun WriteExtrasBar(
                 text = { Text("Export PNG") },
                 onClick = {
                     menuOpen = false
-                    val bmp = canvas?.exportBitmap()
-                    if (bmp == null) toast(context, "Nothing to export") else savePng(context, bmp, fileName)
+                    val view = canvas
+                    if (view == null) {
+                        toast(context, "Nothing to export")
+                    } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        toast(context, "PNG export needs Android 10+")
+                    } else {
+                        val appContext = context.applicationContext
+                        scope.launch {
+                            val msg = withContext(Dispatchers.IO) {
+                                val bmp = view.exportBitmap() ?: return@withContext "Nothing to export"
+                                savePngOffMain(appContext, bmp, fileName)
+                            }
+                            toast(context, msg)
+                        }
+                    }
                 }
             )
             DropdownMenuItem(
                 text = { Text("Export SVG") },
                 onClick = {
                     menuOpen = false
-                    canvas?.exportSvgzBase64Async { b64 -> saveSvg(context, b64, fileName) }
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        toast(context, "SVG export needs Android 10+")
+                    } else {
+                        val appContext = context.applicationContext
+                        canvas?.exportSvgzBase64Async { b64 ->
+                            scope.launch {
+                                val msg = withContext(Dispatchers.IO) {
+                                    saveSvgOffMain(appContext, b64, fileName)
+                                }
+                                toast(context, msg)
+                            }
+                        }
+                    }
                 }
             )
             DropdownMenuItem(
@@ -272,12 +312,11 @@ private fun toast(context: Context, msg: String) =
 
 private fun baseName(fileName: String) = fileName.substringBeforeLast('.').ifEmpty { "sketch" }
 
-private fun savePng(context: Context, bmp: Bitmap, fileName: String) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-        toast(context, "PNG export needs Android 10+")
-        return
-    }
-    runCatching {
+private fun savePngOffMain(context: Context, bmp: Bitmap, fileName: String): String {
+    return try {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return "PNG export needs Android 10+"
+        }
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, baseName(fileName) + ".png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
@@ -286,20 +325,22 @@ private fun savePng(context: Context, bmp: Bitmap, fileName: String) {
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: error("MediaStore insert failed")
         context.contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        toast(context, "Saved to Pictures/OrgWriteNotes")
-    }.onFailure { toast(context, "PNG export failed: ${it.message}") }
+        "Saved to Pictures/OrgWriteNotes"
+    } catch (t: Throwable) {
+        "PNG export failed: ${t.message}"
+    } finally {
+        if (!bmp.isRecycled) bmp.recycle()
+    }
 }
 
-private fun saveSvg(context: Context, svgzBase64: String, fileName: String) {
+private fun saveSvgOffMain(context: Context, svgzBase64: String, fileName: String): String {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-        toast(context, "SVG export needs Android 10+")
-        return
+        return "SVG export needs Android 10+"
     }
     if (svgzBase64.isEmpty()) {
-        toast(context, "Nothing to export")
-        return
+        return "Nothing to export"
     }
-    runCatching {
+    return try {
         val gz = Base64.decode(svgzBase64, Base64.DEFAULT)
         val svg = GZIPInputStream(ByteArrayInputStream(gz)).use { it.readBytes() }
         val values = ContentValues().apply {
@@ -310,8 +351,10 @@ private fun saveSvg(context: Context, svgzBase64: String, fileName: String) {
         val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: error("MediaStore insert failed")
         context.contentResolver.openOutputStream(uri)?.use { it.write(svg) }
-        toast(context, "Saved to Download/OrgWriteNotes")
-    }.onFailure { toast(context, "SVG export failed: ${it.message}") }
+        "Saved to Download/OrgWriteNotes"
+    } catch (t: Throwable) {
+        "SVG export failed: ${t.message}"
+    }
 }
 
 /** B4: template layer (native lock/unlock) and highlight layer (visibility). Ink is always visible. */
@@ -324,26 +367,48 @@ private fun LayersDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var highlightsVisible by remember { mutableStateOf(true) }
-    var opacity by remember { mutableStateOf(1f) }
+    val scope = rememberCoroutineScope()
+    var highlightsVisible by remember(fileName) { mutableStateOf(true) }
+    var opacity by remember(fileName) { mutableStateOf(1f) }
+
+    // Query initial highlight visibility off the main thread when opening the dialog.
+    LaunchedEffect(canvas, fileName) {
+        val view = canvas ?: return@LaunchedEffect
+        view.exportSvgzBase64Async { b64 ->
+            if (b64.isEmpty()) return@exportSvgzBase64Async
+            scope.launch {
+                val hidden = withContext(Dispatchers.Default) {
+                    runCatching { SvgLayers.highlightsHidden(SvgLayers.gunzipBase64(b64)) }.getOrDefault(false)
+                }
+                highlightsVisible = !hidden
+            }
+        }
+    }
 
     fun applyHighlights(visible: Boolean) {
         val view = canvas ?: return
         view.exportSvgzBase64Async { b64 ->
-            runCatching {
-                if (b64.isEmpty()) return@runCatching
-                val svg = SvgLayers.gunzipBase64(b64)
-                val n = SvgLayers.countHighlights(svg)
-                if (n == 0) {
-                    toast(context, "No highlighter strokes on this sketch")
-                    highlightsVisible = true
-                    return@runCatching
+            if (b64.isEmpty()) return@exportSvgzBase64Async
+            scope.launch {
+                val res = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val svg = SvgLayers.gunzipBase64(b64)
+                        val n = SvgLayers.countHighlights(svg)
+                        if (n == 0) null
+                        else SvgLayers.gzipToBase64(SvgLayers.setHighlightsHidden(svg, hidden = !visible))
+                    }
                 }
-                val updated = SvgLayers.toggleHighlightsBase64(b64, hidden = !visible)
-                view.loadFromBase64Svgz(updated)
-                syncClient.flushPendingInkCommit(nodeId, fileName, view.canvasWidthPx, view.canvasHeightPx, updated)
-                highlightsVisible = visible
-            }.onFailure { toast(context, "Layer change failed: ${it.message}") }
+                res.onSuccess { updated ->
+                    if (updated == null) {
+                        toast(context, "No highlighter strokes on this sketch")
+                        highlightsVisible = true
+                    } else {
+                        view.loadFromBase64Svgz(updated)
+                        syncClient.flushPendingInkCommit(nodeId, fileName, view.canvasWidthPx, view.canvasHeightPx, updated)
+                        highlightsVisible = visible
+                    }
+                }.onFailure { toast(context, "Layer change failed: ${it.message}") }
+            }
         }
     }
 
@@ -365,7 +430,8 @@ private fun LayersDialog(
                 Text("Template image opacity", fontSize = 12.sp)
                 Slider(
                     value = opacity,
-                    onValueChange = { opacity = it; canvas?.setTemplateImageOpacity(it) },
+                    onValueChange = { opacity = it },
+                    onValueChangeFinished = { canvas?.setTemplateImageOpacity(opacity) },
                     valueRange = 0.1f..1f,
                     modifier = Modifier.semantics { contentDescription = "Template image opacity" }
                 )
@@ -389,9 +455,19 @@ private fun LayersDialog(
 @Composable
 private fun AudioDialog(fileName: String, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val recording by AudioSketchRecorder.recording.collectAsState()
-    var sessions by remember { mutableStateOf(AudioSketchRecorder.sessions(context, fileName)) }
+    var sessions by remember(fileName) { mutableStateOf<List<AudioSession>>(emptyList()) }
     var playing by remember { mutableStateOf<AudioSession?>(null) }
+
+    LaunchedEffect(fileName) {
+        val appContext = context.applicationContext
+        sessions = withContext(Dispatchers.IO) { AudioSketchRecorder.sessions(appContext, fileName) }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { AudioSketchRecorder.stopPlayback() }
+    }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && AudioSketchRecorder.start(context, fileName)) toast(context, "Recording — keep writing")
@@ -399,13 +475,23 @@ private fun AudioDialog(fileName: String, onDismiss: () -> Unit) {
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            AudioSketchRecorder.stopPlayback()
+            playing = null
+            onDismiss()
+        },
         title = { Text("Audio notes") },
         text = {
             Column {
                 TextButton(onClick = {
                     if (recording) {
-                        AudioSketchRecorder.stop(context)?.let { sessions = AudioSketchRecorder.sessions(context, fileName) }
+                        val appContext = context.applicationContext
+                        scope.launch {
+                            val stopped = withContext(Dispatchers.IO) { AudioSketchRecorder.stop(appContext) }
+                            if (stopped != null) {
+                                sessions = withContext(Dispatchers.IO) { AudioSketchRecorder.sessions(appContext, fileName) }
+                            }
+                        }
                     } else if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                         android.content.pm.PackageManager.PERMISSION_GRANTED
                     ) {
@@ -422,8 +508,16 @@ private fun AudioDialog(fileName: String, onDismiss: () -> Unit) {
                             fontSize = 12.sp, modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = {
-                            if (playing == s) { AudioSketchRecorder.stopPlayback(); playing = null }
-                            else { AudioSketchRecorder.play(s) { playing = null }; playing = s }
+                            if (playing == s) {
+                                AudioSketchRecorder.stopPlayback()
+                                playing = null
+                            } else {
+                                if (AudioSketchRecorder.play(s) { playing = null }) {
+                                    playing = s
+                                } else {
+                                    toast(context, "Could not play audio")
+                                }
+                            }
                         }) { Text(if (playing == s) "Stop" else "Play") }
                         if (playing == s) {
                             TextButton(onClick = {
@@ -438,7 +532,7 @@ private fun AudioDialog(fileName: String, onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(onClick = { AudioSketchRecorder.stopPlayback(); onDismiss() }) { Text("Close") }
+            TextButton(onClick = { AudioSketchRecorder.stopPlayback(); playing = null; onDismiss() }) { Text("Close") }
         }
     )
 }

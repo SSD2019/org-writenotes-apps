@@ -49,14 +49,8 @@ fun OrgWriteNotesTabletScreen(
     val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
     val connectionState by syncClient.connectionState.collectAsState()
-    val summaries by syncClient.nodeSummaries.collectAsState()
-    val bufferOutline by syncClient.bufferOutline.collectAsState()
-    val agendaNodes by syncClient.agendaNodes.collectAsState()
-    val searchNodes by syncClient.searchNodes.collectAsState()
-    val galleryItems by syncClient.galleryItems.collectAsState()
     val activeSnapshot by syncClient.activeSnapshot.collectAsState()
     val remoteZoomedTarget by syncClient.zoomedInkBlockTarget.collectAsState()
-    val pendingOfflineCount by syncClient.pendingOfflineCount.collectAsState()
     val conflictedFiles by syncClient.conflictedFiles.collectAsState()
     SideEffect { syncConflictCount.intValue = conflictedFiles.size }
 
@@ -106,27 +100,6 @@ fun OrgWriteNotesTabletScreen(
         }
     }
 
-    val activeTab = ui.activeTab
-    val searchQuery = ui.searchQuery
-    val targetSummaries = when (activeTab) {
-        SidebarTab.OUTLINE -> bufferOutline
-        SidebarTab.AGENDA -> agendaNodes
-        SidebarTab.SEARCH -> searchNodes
-        else -> summaries
-    }
-    val filteredSummaries = remember(targetSummaries, searchQuery, activeTab) {
-        val q = searchQuery.trim()
-        if (q.isEmpty() || activeTab == SidebarTab.SEARCH) {
-            targetSummaries
-        } else {
-            targetSummaries.filter {
-                it.title.contains(q, ignoreCase = true) ||
-                    (it.todoKeyword?.contains(q, ignoreCase = true) == true) ||
-                    it.tags.any { tag -> tag.contains(q, ignoreCase = true) }
-            }
-        }
-    }
-
     // Auto-hide vs Pinned (Docked): portrait defaults to auto-hide, landscape to docked.
     // Focus mode never docks the sidebar; it shows the icon rail and uses the drawer instead.
     val isPinned = !focusMode && (if (isPortrait) ui.isPinnedPortrait else ui.isPinnedLandscape)
@@ -152,6 +125,16 @@ fun OrgWriteNotesTabletScreen(
         activeSnapshot?.blocks?.filterIsInstance<OrgBlock.InkCanvasBlock>()?.find {
             it.fileName == targetFile
         }
+    }
+
+    // Ensure zoomedSourceView is never leaked when the zoomed overlay leaves composition or target disappears.
+    LaunchedEffect(zoomedBlock) {
+        if (zoomedBlock == null && ui.zoomedSourceView != null) {
+            ui.zoomedSourceView = null
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { ui.zoomedSourceView = null }
     }
 
     val shortcutActions = remember(syncClient) {
@@ -180,43 +163,17 @@ fun OrgWriteNotesTabletScreen(
     val sidebarWidth = if (isPortrait) 290.dp else 310.dp
 
     // One sidebar body for both the docked and the drawer presentation.
+    // Scopes sidebar StateFlow collection so sidebar updates do not recompose the editor pane.
     val sidebarContent: @Composable (docked: Boolean) -> Unit = { docked ->
-        RecentNodesSidebarContent(
+        ScopedSidebarHost(
+            syncClient = syncClient,
+            ui = ui,
             connectionState = connectionState,
-            pendingOfflineCount = pendingOfflineCount,
-            onOpenPairing = {
-                if (!docked) ui.isDrawerOpen = false
-                ui.showPairingDialog = true
-            },
-            searchQuery = searchQuery,
-            onSearchQueryChange = { ui.searchQuery = it },
-            activeTab = activeTab,
-            onTabChange = { ui.selectTab(it) },
-            onOpenNewNodeDialog = { ui.showNewNodeDialog = true },
-            summaries = summaries,
-            filteredSummaries = filteredSummaries,
-            galleryItems = galleryItems,
             activeNodeId = activeSnapshot?.nodeId,
-            onSelectNode = { nodeId ->
-                syncClient.fetchNode(nodeId)
-                if (!docked) ui.isDrawerOpen = false // Auto-hide upon selection
-            },
-            onSelectGalleryItem = { item ->
-                item.nodeId?.let { syncClient.fetchNode(it) }
-                ui.zoomedInkBlockFileName = item.fileName
-                if (!docked) ui.isDrawerOpen = false
-            },
-            onClearHistory = { syncClient.clearHistory() },
-            onOpenConflicts = {
-                if (!docked) ui.isDrawerOpen = false
-                ui.showConflictDialog = true
-            },
-            isPinned = docked,
-            onTogglePin = {
-                if (focusMode) toggleFocusMode() else onTogglePin()
-                if (!docked) ui.isDrawerOpen = false
-            },
-            onClose = if (docked) null else ({ ui.isDrawerOpen = false })
+            docked = docked,
+            focusMode = focusMode,
+            onToggleFocusMode = toggleFocusMode,
+            onTogglePin = onTogglePin
         )
     }
 
@@ -340,6 +297,11 @@ fun OrgWriteNotesTabletScreen(
 
         // 4. Full-Screen Zoomed Editor Overlay (rendered on top so inline views stay alive underneath)
         if (activeSnapshot != null && zoomedBlock != null) {
+            DisposableEffect(zoomedBlock.blockId, zoomedBlock.fileName) {
+                onDispose {
+                    ui.zoomedSourceView = null
+                }
+            }
             WriteZoomedEditorOverlay(
                 nodeId = activeSnapshot!!.nodeId,
                 nodeTitle = activeSnapshot!!.header.title,
@@ -380,6 +342,9 @@ fun OrgWriteNotesTabletScreen(
     }
 
     if (ui.showCommandPalette) {
+        val summaries by syncClient.nodeSummaries.collectAsState()
+        val bufferOutline by syncClient.bufferOutline.collectAsState()
+        val agendaNodes by syncClient.agendaNodes.collectAsState()
         val paletteSearchNodes by syncClient.paletteSearchNodes.collectAsState()
         val paletteActions = buildList {
             add(PaletteAction(if (focusMode) "Exit focus mode" else "Enter focus mode", "Ctrl+\\") { toggleFocusMode() })
@@ -490,6 +455,84 @@ fun OrgWriteNotesTabletScreen(
             containerColor = if (isEInk) Color.White else Color(0xFF1E293B)
         )
     }
+}
+
+@Composable
+private fun ScopedSidebarHost(
+    syncClient: EmacsSyncClient,
+    ui: TabletUiState,
+    connectionState: ConnectionState,
+    activeNodeId: String?,
+    docked: Boolean,
+    focusMode: Boolean,
+    onToggleFocusMode: () -> Unit,
+    onTogglePin: () -> Unit
+) {
+    val summaries by syncClient.nodeSummaries.collectAsState()
+    val bufferOutline by syncClient.bufferOutline.collectAsState()
+    val agendaNodes by syncClient.agendaNodes.collectAsState()
+    val searchNodes by syncClient.searchNodes.collectAsState()
+    val galleryItems by syncClient.galleryItems.collectAsState()
+    val pendingOfflineCount by syncClient.pendingOfflineCount.collectAsState()
+
+    val activeTab = ui.activeTab
+    val searchQuery = ui.searchQuery
+    val targetSummaries = when (activeTab) {
+        SidebarTab.OUTLINE -> bufferOutline
+        SidebarTab.AGENDA -> agendaNodes
+        SidebarTab.SEARCH -> searchNodes
+        else -> summaries
+    }
+    val filteredSummaries = remember(targetSummaries, searchQuery, activeTab) {
+        val q = searchQuery.trim()
+        if (q.isEmpty() || activeTab == SidebarTab.SEARCH) {
+            targetSummaries
+        } else {
+            targetSummaries.filter {
+                it.title.contains(q, ignoreCase = true) ||
+                    (it.todoKeyword?.contains(q, ignoreCase = true) == true) ||
+                    it.tags.any { tag -> tag.contains(q, ignoreCase = true) }
+            }
+        }
+    }
+
+    RecentNodesSidebarContent(
+        connectionState = connectionState,
+        pendingOfflineCount = pendingOfflineCount,
+        onOpenPairing = {
+            if (!docked) ui.isDrawerOpen = false
+            ui.showPairingDialog = true
+        },
+        searchQuery = searchQuery,
+        onSearchQueryChange = { ui.searchQuery = it },
+        activeTab = activeTab,
+        onTabChange = { ui.selectTab(it) },
+        onOpenNewNodeDialog = { ui.showNewNodeDialog = true },
+        summaries = summaries,
+        filteredSummaries = filteredSummaries,
+        galleryItems = galleryItems,
+        activeNodeId = activeNodeId,
+        onSelectNode = { nodeId ->
+            syncClient.fetchNode(nodeId)
+            if (!docked) ui.isDrawerOpen = false // Auto-hide upon selection
+        },
+        onSelectGalleryItem = { item ->
+            item.nodeId?.let { syncClient.fetchNode(it) }
+            ui.zoomedInkBlockFileName = item.fileName
+            if (!docked) ui.isDrawerOpen = false
+        },
+        onClearHistory = { syncClient.clearHistory() },
+        onOpenConflicts = {
+            if (!docked) ui.isDrawerOpen = false
+            ui.showConflictDialog = true
+        },
+        isPinned = docked,
+        onTogglePin = {
+            if (focusMode) onToggleFocusMode() else onTogglePin()
+            if (!docked) ui.isDrawerOpen = false
+        },
+        onClose = if (docked) null else ({ ui.isDrawerOpen = false })
+    )
 }
 
 fun connectionDotColor(state: ConnectionState): Color {

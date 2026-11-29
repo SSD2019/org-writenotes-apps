@@ -19,17 +19,17 @@ class ChoreographerWatchdog {
     private val main = Handler(Looper.getMainLooper())
     private var thread: HandlerThread? = null
     private var worker: Handler? = null
-    private var choreographer: Choreographer? = null
+    @Volatile private var choreographer: Choreographer? = null
 
     @Volatile private var running = false
     @Volatile private var lastMainMs = 0L
     @Volatile private var lastAckMs = 0L
-    private var lastRecoveryMs = 0L
+    @Volatile private var lastRecoveryMs = 0L
 
-    private var rootView: View? = null
-    private var viewRoot: Any? = null
-    private var batchedFlag: java.lang.reflect.Field? = null
-    private var doConsume: java.lang.reflect.Method? = null
+    @Volatile private var rootView: View? = null
+    @Volatile private var viewRoot: Any? = null
+    @Volatile private var batchedFlag: java.lang.reflect.Field? = null
+    @Volatile private var doConsume: java.lang.reflect.Method? = null
     @Volatile private var batchStuckSinceMs = 0L
 
     /** Call on the main thread. [decor] is the activity's decor view, used to find its ViewRootImpl. */
@@ -51,16 +51,20 @@ class ChoreographerWatchdog {
 
     fun stop() {
         running = false
+        main.removeCallbacksAndMessages(null)
         worker?.removeCallbacksAndMessages(null)
         thread?.quitSafely()
         thread = null
         worker = null
+        rootView = null
+        viewRoot = null
+        choreographer = null
     }
 
     private var getRootMethod: java.lang.reflect.Method? = null
-    private var pendingCountField: java.lang.reflect.Field? = null
-    private var processScheduledField: java.lang.reflect.Field? = null
-    private var doProcess: java.lang.reflect.Method? = null
+    @Volatile private var pendingCountField: java.lang.reflect.Field? = null
+    @Volatile private var processScheduledField: java.lang.reflect.Field? = null
+    @Volatile private var doProcess: java.lang.reflect.Method? = null
     @Volatile private var pendingSinceMs = 0L
 
     /** Resolves the current ViewRootImpl and its input-queue state via reflection (main thread only). */

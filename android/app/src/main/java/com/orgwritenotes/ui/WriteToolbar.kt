@@ -1590,8 +1590,9 @@ internal fun StatusbarMiniPill(
 }
 
 /** Reports this element's window bounds into [rects] while composed, so the Onyx pen layer can avoid it. */
-internal fun Modifier.trackWindowRect(rects: SnapshotStateMap<String, android.graphics.Rect>, key: String): Modifier =
-    composed {
+internal fun Modifier.trackWindowRect(rects: SnapshotStateMap<String, android.graphics.Rect>, key: String): Modifier {
+    if (!OnyxEInkBridge.isEInkDevice) return this
+    return composed {
         DisposableEffect(key) { onDispose { rects.remove(key) } }
         onGloballyPositioned { c ->
             val b = c.boundsInWindow()
@@ -1599,6 +1600,7 @@ internal fun Modifier.trackWindowRect(rects: SnapshotStateMap<String, android.gr
             if (rects[key] != r) rects[key] = r
         }
     }
+}
 
 @Composable
 fun WriteToolbarDivider() {

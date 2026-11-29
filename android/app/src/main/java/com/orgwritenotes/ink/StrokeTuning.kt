@@ -41,15 +41,18 @@ object StrokeTuning {
 
     /** Exponential moving-average smoother for one stroke. */
     class Smoother {
-        private var sx = 0f
-        private var sy = 0f
+        var sx = 0f
+            private set
+        var sy = 0f
+            private set
 
         fun reset(x: Float, y: Float) {
             sx = x
             sy = y
         }
 
-        fun apply(x: Float, y: Float): Pair<Float, Float> {
+        /** Updates [sx] and [sy] in-place without allocating a Pair. */
+        fun update(x: Float, y: Float) {
             val a = smoothing
             if (a <= 0f) {
                 sx = x
@@ -58,6 +61,10 @@ object StrokeTuning {
                 sx = sx * a + x * (1f - a)
                 sy = sy * a + y * (1f - a)
             }
+        }
+
+        fun apply(x: Float, y: Float): Pair<Float, Float> {
+            update(x, y)
             return Pair(sx, sy)
         }
     }

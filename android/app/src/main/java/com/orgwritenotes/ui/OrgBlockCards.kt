@@ -77,6 +77,7 @@ internal fun ChecklistBlockCard(
                 .padding(14.dp)
         ) {
             block.items.forEach { item ->
+                key(item.line) {
                 val checked = item.state == ChecklistState.CHECKED
                 val isPartial = item.state == ChecklistState.PARTIAL
                 var showItemMenu by remember(item.line) { mutableStateOf(false) }
@@ -207,6 +208,7 @@ internal fun ChecklistBlockCard(
                             }
                         )
                     }
+                }
                 }
             }
 
@@ -552,9 +554,13 @@ internal fun InkCanvasBlockCard(
     val fgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkFgArgb() }
     val effectiveDark = !isEInk && emacsTheme.isDark
 
-    LaunchedEffect(emacsTheme, canvasViewRef, isEInk) {
-        canvasViewRef?.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-    }
+    val latestNodeId by rememberUpdatedState(nodeId)
+    val latestFileName by rememberUpdatedState(block.fileName)
+    val latestSyncClient by rememberUpdatedState(syncClient)
+    val latestOnActivateDrawing by rememberUpdatedState(onActivateDrawing)
+    val latestOnActiveStateUpdated by rememberUpdatedState(onActiveStateUpdated)
+    val latestOnRegisterView by rememberUpdatedState(onRegisterView)
+    val latestOnUnregisterView by rememberUpdatedState(onUnregisterView)
 
     val density = LocalDensity.current
     val heightDp = with(density) { canvasHeightPx.toDp() }
@@ -576,91 +582,93 @@ internal fun InkCanvasBlockCard(
                 .height(heightDp)
         ) {
             // Embedded Stylus Labs Write C++ Canvas View
-            AndroidView(
-                factory = { ctx ->
-                    WriteCanvasBlockView(
-                        context = ctx,
-                        initialWidth = block.width,
-                        initialHeight = canvasHeightPx,
-                        xRuling = block.xRuling,
-                        yRuling = block.yRuling,
-                        isZoomedMode = false,
-                        onCanvasActivated = {
-                            canvasViewRef?.let { onActivateDrawing(it) }
-                        },
-                        onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
-                            syncClient.streamStrokeAndScheduleCommit(
-                                nodeId = nodeId,
-                                fileName = block.fileName,
-                                pathXml = pathXml,
-                                canvasWidth = w,
-                                canvasHeight = h,
-                                exportSvgzBase64Provider = exportSvgzBase64
-                            )
-                        },
-                        onHeightExpanded = { newHeight ->
-                            canvasHeightPx = newHeight
-                        },
-                        onSelectionChanged = { sel ->
-                            localSelection = sel
-                            canvasViewRef?.let { view ->
-                                onActiveStateUpdated(
-                                    view.canUndoNow(),
-                                    view.canRedoNow(),
-                                    view.queryPageSetupState(),
-                                    sel
+            key(block.blockId, block.fileName) {
+                AndroidView(
+                    factory = { ctx ->
+                        WriteCanvasBlockView(
+                            context = ctx,
+                            initialWidth = block.width,
+                            initialHeight = canvasHeightPx,
+                            xRuling = block.xRuling,
+                            yRuling = block.yRuling,
+                            isZoomedMode = false,
+                            onCanvasActivated = {
+                                canvasViewRef?.let { latestOnActivateDrawing(it) }
+                            },
+                            onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
+                                latestSyncClient.streamStrokeAndScheduleCommit(
+                                    nodeId = latestNodeId,
+                                    fileName = latestFileName,
+                                    pathXml = pathXml,
+                                    canvasWidth = w,
+                                    canvasHeight = h,
+                                    exportSvgzBase64Provider = exportSvgzBase64
                                 )
+                            },
+                            onHeightExpanded = { newHeight ->
+                                canvasHeightPx = newHeight
+                            },
+                            onSelectionChanged = { sel ->
+                                localSelection = sel
+                                canvasViewRef?.let { view ->
+                                    latestOnActiveStateUpdated(
+                                        view.canUndoNow(),
+                                        view.canRedoNow(),
+                                        view.queryPageSetupState(),
+                                        sel
+                                    )
+                                }
+                            },
+                            onViewportChanged = { _, undoAvail, redoAvail, setup ->
+                                latestOnActiveStateUpdated(undoAvail, redoAvail, setup, localSelection)
+                            },
+                            onFlushPendingChanges = { w, h, b64 ->
+                                latestSyncClient.flushPendingInkCommit(
+                                    nodeId = latestNodeId,
+                                    fileName = latestFileName,
+                                    canvasWidth = w,
+                                    canvasHeight = h,
+                                    svgzBase64 = b64
+                                )
+                            },
+                            onLaserPoint = { lx, ly ->
+                                latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
                             }
-                        },
-                        onViewportChanged = { _, undoAvail, redoAvail, setup ->
-                            onActiveStateUpdated(undoAvail, redoAvail, setup, localSelection)
-                        },
-                        onFlushPendingChanges = { w, h, b64 ->
-                            syncClient.flushPendingInkCommit(
-                                nodeId = nodeId,
-                                fileName = block.fileName,
-                                canvasWidth = w,
-                                canvasHeight = h,
-                                svgzBase64 = b64
+                        ).apply {
+                            setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                            loadFromBase64Svgz(block.svgzBase64)
+                            lastLoadedSvgzBase64 = block.svgzBase64
+                            configureTool(
+                                activeMode,
+                                selectedColor,
+                                selectedWidth,
+                                selectedPenTip,
+                                pressureEnabled,
+                                snapToGrid,
+                                lineDrawing,
+                                chiselAngle
                             )
-                        },
-                        onLaserPoint = { lx, ly ->
-                            syncClient.sendLaserPoint(nodeId, block.fileName, lx, ly)
+                            canvasViewRef = this
+                            latestOnRegisterView(this)
                         }
-                    ).apply {
-                        setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                        loadFromBase64Svgz(block.svgzBase64)
-                        lastLoadedSvgzBase64 = block.svgzBase64
-                        configureTool(
-                            activeMode,
-                            selectedColor,
-                            selectedWidth,
-                            selectedPenTip,
-                            pressureEnabled,
-                            snapToGrid,
-                            lineDrawing,
-                            chiselAngle
-                        )
-                        canvasViewRef = this
-                        onRegisterView(this)
-                    }
-                },
-                update = { view ->
-                    onRegisterView(view)
-                    view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                    if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
-                        lastLoadedSvgzBase64 = block.svgzBase64
-                        if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
-                            view.loadFromBase64Svgz(block.svgzBase64)
+                    },
+                    update = { view ->
+                        latestOnRegisterView(view)
+                        view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                        if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
+                            lastLoadedSvgzBase64 = block.svgzBase64
+                            if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
+                                view.loadFromBase64Svgz(block.svgzBase64)
+                            }
                         }
-                    }
-                    if (view.canvasHeightPx != canvasHeightPx) {
-                        canvasHeightPx = view.canvasHeightPx
-                    }
-                },
-                onRelease = { view -> onUnregisterView(view) },
-                modifier = Modifier.fillMaxSize()
-            )
+                        if (view.canvasHeightPx != canvasHeightPx) {
+                            canvasHeightPx = view.canvasHeightPx
+                        }
+                    },
+                    onRelease = { view -> latestOnUnregisterView(view) },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
 
             // Subtle corner badge on the paper sheet (shows active indicator + 1-tap full-screen zoom)
             Row(

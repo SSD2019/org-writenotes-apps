@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -18,6 +19,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.orgwritenotes.ink.OnyxEInkBridge
+import java.util.EnumMap
 
 // Vector icon set taken from Stylus Labs Write.
 
@@ -162,6 +164,22 @@ enum class WriteIconAsset(
     );
 }
 
+private object WriteIconCache {
+    private val pathCache = EnumMap<WriteIconAsset, List<Path>>(WriteIconAsset::class.java)
+    val lassoStroke = Stroke(
+        width = 4f,
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f)
+    )
+    val expandRectStroke = Stroke(width = 4f)
+    val expandDashEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+
+    fun pathsFor(asset: WriteIconAsset): List<Path> = synchronized(pathCache) {
+        pathCache[asset] ?: asset.pathData.map { d -> PathParser().parsePathString(d).toPath() }.also {
+            pathCache[asset] = it
+        }
+    }
+}
+
 @Composable
 fun WriteSvgIcon(
     asset: WriteIconAsset,
@@ -169,9 +187,7 @@ fun WriteSvgIcon(
     size: Dp = 20.dp,
     contentDescription: String? = null
 ) {
-    val parsedPaths = remember(asset) {
-        asset.pathData.map { d -> PathParser().parsePathString(d).toPath() }
-    }
+    val parsedPaths = WriteIconCache.pathsFor(asset)
     val a11y = if (contentDescription != null) {
         Modifier.semantics { this.contentDescription = contentDescription }
     } else {
@@ -191,10 +207,7 @@ fun WriteSvgIcon(
                     color = tint,
                     radius = 34.377f,
                     center = Offset(48f, 48f),
-                    style = Stroke(
-                        width = 4f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f)
-                    )
+                    style = WriteIconCache.lassoStroke
                 )
             }
             if (asset.isExpandDownIcon) {
@@ -202,14 +215,14 @@ fun WriteSvgIcon(
                     color = tint,
                     topLeft = Offset(16.75f, 11.74f),
                     size = Size(42.0f, 72.9f),
-                    style = Stroke(width = 4f)
+                    style = WriteIconCache.expandRectStroke
                 )
                 drawLine(
                     color = tint,
                     start = Offset(18f, 58.75f),
                     end = Offset(56.8f, 58.75f),
                     strokeWidth = 4f,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+                    pathEffect = WriteIconCache.expandDashEffect
                 )
             }
             if (asset.isExpandRightIcon) {
@@ -217,14 +230,14 @@ fun WriteSvgIcon(
                     color = tint,
                     topLeft = Offset(16.75f, 11.74f),
                     size = Size(62.4f, 47.0f),
-                    style = Stroke(width = 4f)
+                    style = WriteIconCache.expandRectStroke
                 )
                 drawLine(
                     color = tint,
                     start = Offset(58.75f, 13.5f),
                     end = Offset(58.75f, 56.87f),
                     strokeWidth = 4f,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+                    pathEffect = WriteIconCache.expandDashEffect
                 )
             }
         }

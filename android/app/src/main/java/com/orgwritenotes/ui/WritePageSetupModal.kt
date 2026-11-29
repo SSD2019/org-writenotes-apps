@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.sp
 import com.orgwritenotes.ink.OnyxEInkBridge
 import com.orgwritenotes.ink.WritePageSetupState
 import com.orgwritenotes.ink.WriteTemplateStyle
+import kotlinx.coroutines.launch
 
 // Page setup modal: paper template, rulings, size and colors.
 
@@ -66,28 +67,35 @@ fun WritePageSetupModal(
     var rulingStyle by remember { mutableStateOf(WriteTemplateStyle.fromNativeCode(currentSetup.rulingStyle)) }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var pendingImageAsBackground by remember { mutableStateOf(true) }
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null && onInsertImage != null) {
-            try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bytes = stream.readBytes()
-                    if (bytes.isNotEmpty()) {
-                        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                        if (pendingImageAsBackground && opts.outWidth > 0 && opts.outHeight > 0) {
-                            width = opts.outWidth.coerceIn(800, 4800)
-                            height = opts.outHeight.coerceIn(600, 8000)
+            val appContext = context.applicationContext
+            val asBg = pendingImageAsBackground
+            scope.launch {
+                val decoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                            val bytes = stream.readBytes()
+                            if (bytes.isEmpty()) return@runCatching null
+                            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                            Triple(bytes, opts.outWidth, opts.outHeight)
                         }
-                        onInsertImage(bytes, pendingImageAsBackground)
-                        if (pendingImageAsBackground) {
-                            rulingStyle = WriteTemplateStyle.CUSTOM_DESIGNER
-                        }
-                    }
+                    }.getOrNull()
+                } ?: return@launch
+                val (bytes, imgW, imgH) = decoded
+                if (asBg && imgW > 0 && imgH > 0) {
+                    width = imgW.coerceIn(800, 4800)
+                    height = imgH.coerceIn(600, 8000)
                 }
-            } catch (_: Exception) {
+                onInsertImage(bytes, asBg)
+                if (asBg) {
+                    rulingStyle = WriteTemplateStyle.CUSTOM_DESIGNER
+                }
             }
         }
     }

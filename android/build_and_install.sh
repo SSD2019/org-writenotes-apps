@@ -24,11 +24,42 @@ ls -lh "$APK_PATH"
 echo "=== [2/2] Installing APK onto connected Android tablet ==="
 ADB="$SDK_DIR/platform-tools/adb"
 "$ADB" devices -l
-if "$ADB" get-state >/dev/null 2>&1; then
-    "$ADB" install -r -d "$APK_PATH"
-    "$ADB" reverse tcp:9876 tcp:9876
-    "$ADB" shell am start -n com.orgwritenotes/.MainActivity
-    echo "SUCCESS: Installed and launched Org-WriteNotes on device, with adb reverse tcp:9876 tcp:9876 active!"
+
+SERIAL="${ADB_SERIAL:-}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -s|--serial)
+            SERIAL="${2:-}"
+            shift 2
+            ;;
+        *)
+            if [[ -z "$SERIAL" ]]; then
+                SERIAL="$1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [[ -z "$SERIAL" ]]; then
+    ONLINE_SERIALS=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && ONLINE_SERIALS+=("$line")
+    done < <("$ADB" devices | awk 'NR>1 && $2=="device" {print $1}')
+    if [[ ${#ONLINE_SERIALS[@]} -eq 1 ]]; then
+        SERIAL="${ONLINE_SERIALS[0]}"
+    elif [[ ${#ONLINE_SERIALS[@]} -gt 1 ]]; then
+        echo "ERROR: Multiple ADB devices detected (${ONLINE_SERIALS[*]}). Pass -s <serial> or set ADB_SERIAL."
+        exit 1
+    fi
+fi
+
+if [[ -n "$SERIAL" ]] && "$ADB" -s "$SERIAL" get-state >/dev/null 2>&1; then
+    echo "Targeting ADB device: $SERIAL"
+    "$ADB" -s "$SERIAL" install -r -d "$APK_PATH"
+    "$ADB" -s "$SERIAL" reverse tcp:9876 tcp:9876
+    "$ADB" -s "$SERIAL" shell am start -n com.orgwritenotes/.MainActivity
+    echo "SUCCESS: Installed and launched Org-WriteNotes on $SERIAL, with adb reverse tcp:9876 tcp:9876 active!"
 else
     echo "WARNING: No online ADB device currently detected. Connect tablet via USB and re-run."
 fi

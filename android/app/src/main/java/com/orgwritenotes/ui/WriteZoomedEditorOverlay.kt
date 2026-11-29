@@ -30,6 +30,10 @@ import com.orgwritenotes.ink.WritePenTip
 import com.orgwritenotes.ink.WriteSelectionState
 import com.orgwritenotes.model.OrgBlock
 import com.orgwritenotes.sync.EmacsSyncClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Full-Screen Stylus Labs Write UI when the user chooses to zoom into a specific `.svgz` drawing.
@@ -44,44 +48,42 @@ fun WriteZoomedEditorOverlay(
     onCloseZoom: (updatedWidth: Int, updatedHeight: Int) -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
-    var canvasViewRef by remember(block.blockId) { mutableStateOf<WriteCanvasBlockView?>(null) }
+    var canvasViewRef by remember(block.blockId, block.fileName) { mutableStateOf<WriteCanvasBlockView?>(null) }
     val connectionState by syncClient.connectionState.collectAsState()
     val emacsTheme by syncClient.emacsTheme.collectAsState()
     val effectiveDark = if (isEInk) false else emacsTheme.isDark
     val bgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkBgArgb() }
     val fgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkFgArgb() }
-    LaunchedEffect(effectiveDark, bgArgb, fgArgb, canvasViewRef) {
-        canvasViewRef?.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-    }
 
-    var activeMode by remember(block.blockId) { mutableStateOf(StylusToolMode.PEN) }
-    var lastEraserMode by remember(block.blockId) { mutableStateOf(StylusToolMode.ERASER) }
-    var lastSelectMode by remember(block.blockId) { mutableStateOf(StylusToolMode.SELECT_LASSO) }
-    var lastInsertSpaceMode by remember(block.blockId) { mutableStateOf(StylusToolMode.INSERT_SPACE_RULED) }
+    var activeMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.PEN) }
+    var lastEraserMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.ERASER) }
+    var lastSelectMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.SELECT_LASSO) }
+    var lastInsertSpaceMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.INSERT_SPACE_RULED) }
 
-    var showPenToolbar by remember(block.blockId) { mutableStateOf(true) }
-    var selectedColor by remember(block.blockId) {
+    var showPenToolbar by remember(block.blockId, block.fileName) { mutableStateOf(true) }
+    var selectedColor by remember(block.blockId, block.fileName) {
         mutableStateOf(if (isEInk) 0xFF000000.toInt() else 0xFF1E293B.toInt())
     }
-    var selectedWidth by remember(block.blockId) { mutableStateOf(2.6f) }
-    var selectedPenTip by remember(block.blockId) { mutableStateOf(WritePenTip.ROUND) }
-    var chiselAngle by remember(block.blockId) { mutableStateOf(45f) }
-    var pressureEnabled by remember(block.blockId) { mutableStateOf(true) }
-    var snapToGrid by remember(block.blockId) { mutableStateOf(false) }
-    var lineDrawing by remember(block.blockId) { mutableStateOf(false) }
-    var singleTouchPan by remember(block.blockId) { mutableStateOf(true) }
+    var selectedWidth by remember(block.blockId, block.fileName) { mutableStateOf(2.6f) }
+    var selectedPenTip by remember(block.blockId, block.fileName) { mutableStateOf(WritePenTip.ROUND) }
+    var chiselAngle by remember(block.blockId, block.fileName) { mutableStateOf(45f) }
+    var pressureEnabled by remember(block.blockId, block.fileName) { mutableStateOf(true) }
+    var snapToGrid by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var lineDrawing by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var singleTouchPan by remember(block.blockId, block.fileName) { mutableStateOf(true) }
 
-    var showPageSetupDialog by remember { mutableStateOf(false) }
-    var showDeleteConfirmDialog by remember(block.blockId) { mutableStateOf(false) }
-    var showOcrDialog by remember { mutableStateOf(false) }
-    var ocrDraftText by remember { mutableStateOf("") }
-    var splitTarget by remember(block.blockId) { mutableStateOf<SplitTarget?>(null) }
+    var showPageSetupDialog by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var showOcrDialog by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var ocrDraftText by remember(block.blockId, block.fileName) { mutableStateOf("") }
+    var splitTarget by remember(block.blockId, block.fileName) { mutableStateOf<SplitTarget?>(null) }
 
-    var selectionState by remember { mutableStateOf(WriteSelectionState()) }
-    var zoomScale by remember { mutableStateOf(1.0f) }
-    var canUndo by remember { mutableStateOf(false) }
-    var canRedo by remember { mutableStateOf(false) }
-    var pageSetup by remember {
+    var selectionState by remember(block.blockId, block.fileName) { mutableStateOf(WriteSelectionState()) }
+    var zoomScale by remember(block.blockId, block.fileName) { mutableStateOf(1.0f) }
+    var viewportTick by remember(block.blockId, block.fileName) { mutableIntStateOf(0) }
+    var canUndo by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var canRedo by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    var pageSetup by remember(block.blockId, block.fileName) {
         mutableStateOf(
             WritePageSetupState(
                 width = block.width,
@@ -93,23 +95,51 @@ fun WriteZoomedEditorOverlay(
     }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latestNodeId by rememberUpdatedState(nodeId)
+    val latestFileName by rememberUpdatedState(block.fileName)
+    val latestSyncClient by rememberUpdatedState(syncClient)
+
+    // Debounce SharedPreferences viewport saves instead of writing on every pinch/pan frame.
+    LaunchedEffect(viewportTick, block.fileName) {
+        if (viewportTick > 0) {
+            delay(400L)
+            canvasViewRef?.let { cv ->
+                WritePenPresetStorage.saveViewport(context, block.fileName, cv.zoomScale, cv.panOffsetX, cv.panOffsetY)
+            }
+        }
+    }
+    DisposableEffect(block.blockId, block.fileName) {
+        onDispose {
+            canvasViewRef?.let { cv ->
+                WritePenPresetStorage.saveViewport(context, block.fileName, cv.zoomScale, cv.panOffsetX, cv.panOffsetY)
+            }
+        }
+    }
+
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bytes = stream.readBytes()
-                    if (bytes.isNotEmpty()) {
-                        canvasViewRef?.insertImageBytes(bytes, asBackground = false)
-                    }
+            val appContext = context.applicationContext
+            scope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }.getOrNull()
                 }
-            } catch (_: Exception) {}
+                if (bytes != null && bytes.isNotEmpty()) {
+                    canvasViewRef?.insertImageBytes(bytes, asBackground = false)
+                }
+            }
         }
     }
 
     val closeZoomWithAdopt: () -> Unit = {
         val zoomedView = canvasViewRef
+        if (zoomedView != null) {
+            WritePenPresetStorage.saveViewport(context, block.fileName, zoomedView.zoomScale, zoomedView.panOffsetX, zoomedView.panOffsetY)
+        }
         if (sourceInlineView != null && zoomedView != null) {
             sourceInlineView.adoptSessionAndBitmapFrom(zoomedView, transferBitmapOwnership = true)
         }
@@ -267,102 +297,102 @@ fun WriteZoomedEditorOverlay(
                 if (file == block.fileName) canvasViewRef?.loadFromBase64Svgz(b64)
             }
         }
-        var lastLoadedSvgzBase64 by remember(block.blockId) { mutableStateOf(block.svgzBase64) }
+        var lastLoadedSvgzBase64 by remember(block.blockId, block.fileName) { mutableStateOf(block.svgzBase64) }
         var showMinimap by remember { mutableStateOf(false) }
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    WriteCanvasBlockView(
-                        context = ctx,
-                        initialWidth = block.width,
-                        initialHeight = block.height,
-                        xRuling = block.xRuling,
-                        yRuling = block.yRuling,
-                        isZoomedMode = true,
-                        adoptFromView = sourceInlineView,
-                        onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
-                            com.orgwritenotes.ink.AudioSketchRecorder.noteStroke(block.fileName)
-                            syncClient.streamStrokeAndScheduleCommit(
-                                nodeId = nodeId,
-                                fileName = block.fileName,
-                                pathXml = pathXml,
-                                canvasWidth = w,
-                                canvasHeight = h,
-                                exportSvgzBase64Provider = exportSvgzBase64
-                            )
-                        },
-                        onHeightExpanded = { newH ->
-                            pageSetup = pageSetup.copy(height = newH)
-                        },
-                        onSelectionChanged = { sel ->
-                            selectionState = sel
-                        },
-                        onViewportChanged = { scale, undoAvail, redoAvail, setup ->
-                            zoomScale = scale
-                            canUndo = undoAvail
-                            canRedo = redoAvail
-                            pageSetup = setup
-                            canvasViewRef?.let { cv ->
-                                WritePenPresetStorage.saveViewport(context, block.fileName, cv.zoomScale, cv.panOffsetX, cv.panOffsetY)
+            key(block.blockId, block.fileName) {
+                AndroidView(
+                    factory = { ctx ->
+                        WriteCanvasBlockView(
+                            context = ctx,
+                            initialWidth = block.width,
+                            initialHeight = block.height,
+                            xRuling = block.xRuling,
+                            yRuling = block.yRuling,
+                            isZoomedMode = true,
+                            adoptFromView = sourceInlineView,
+                            onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
+                                com.orgwritenotes.ink.AudioSketchRecorder.noteStroke(latestFileName)
+                                latestSyncClient.streamStrokeAndScheduleCommit(
+                                    nodeId = latestNodeId,
+                                    fileName = latestFileName,
+                                    pathXml = pathXml,
+                                    canvasWidth = w,
+                                    canvasHeight = h,
+                                    exportSvgzBase64Provider = exportSvgzBase64
+                                )
+                            },
+                            onHeightExpanded = { newH ->
+                                pageSetup = pageSetup.copy(height = newH)
+                            },
+                            onSelectionChanged = { sel ->
+                                selectionState = sel
+                            },
+                            onViewportChanged = { scale, undoAvail, redoAvail, setup ->
+                                zoomScale = scale
+                                canUndo = undoAvail
+                                canRedo = redoAvail
+                                pageSetup = setup
+                                viewportTick++
+                            },
+                            onFlushPendingChanges = { w, h, b64 ->
+                                latestSyncClient.flushPendingInkCommit(
+                                    nodeId = latestNodeId,
+                                    fileName = latestFileName,
+                                    canvasWidth = w,
+                                    canvasHeight = h,
+                                    svgzBase64 = b64
+                                )
+                            },
+                            onLaserPoint = { lx, ly ->
+                                latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
                             }
-                        },
-                        onFlushPendingChanges = { w, h, b64 ->
-                            syncClient.flushPendingInkCommit(
-                                nodeId = nodeId,
-                                fileName = block.fileName,
-                                canvasWidth = w,
-                                canvasHeight = h,
-                                svgzBase64 = b64
+                        ).apply {
+                            singleTouchPanInZoomedMode = singleTouchPan
+                            setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                            if (sourceInlineView == null) {
+                                loadFromBase64Svgz(block.svgzBase64)
+                            } else {
+                                canUndo = canUndoNow()
+                                canRedo = canRedoNow()
+                                pageSetup = queryPageSetupState()
+                            }
+                            WritePenPresetStorage.loadViewport(context, block.fileName)?.let { (savedScale, savedPanX, savedPanY) ->
+                                zoomScale = savedScale
+                                panOffsetX = savedPanX
+                                panOffsetY = savedPanY
+                                invalidate()
+                            }
+                            configureTool(
+                                activeMode,
+                                selectedColor,
+                                selectedWidth,
+                                selectedPenTip,
+                                pressureEnabled,
+                                snapToGrid,
+                                lineDrawing,
+                                chiselAngle
                             )
-                        },
-                        onLaserPoint = { lx, ly ->
-                            syncClient.sendLaserPoint(nodeId, block.fileName, lx, ly)
+                            canvasViewRef = this
                         }
-                    ).apply {
-                        singleTouchPanInZoomedMode = singleTouchPan
-                        setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                        if (sourceInlineView == null) {
-                            loadFromBase64Svgz(block.svgzBase64)
-                        } else {
-                            canUndo = canUndoNow()
-                            canRedo = canRedoNow()
-                            pageSetup = queryPageSetupState()
+                    },
+                    update = { view ->
+                        view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                        view.rawExcludeWindowRects = overlayRects.values.toList()
+                        if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
+                            lastLoadedSvgzBase64 = block.svgzBase64
+                            if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
+                                view.loadFromBase64Svgz(block.svgzBase64)
+                            }
                         }
-                        WritePenPresetStorage.loadViewport(context, block.fileName)?.let { (savedScale, savedPanX, savedPanY) ->
-                            zoomScale = savedScale
-                            panOffsetX = savedPanX
-                            panOffsetY = savedPanY
-                            invalidate()
-                        }
-                        configureTool(
-                            activeMode,
-                            selectedColor,
-                            selectedWidth,
-                            selectedPenTip,
-                            pressureEnabled,
-                            snapToGrid,
-                            lineDrawing,
-                            chiselAngle
-                        )
-                        canvasViewRef = this
-                    }
-                },
-                update = { view ->
-                    view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                    view.rawExcludeWindowRects = overlayRects.values.toList()
-                    if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
-                        lastLoadedSvgzBase64 = block.svgzBase64
-                        if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
-                            view.loadFromBase64Svgz(block.svgzBase64)
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
 
             splitTarget?.let { target ->
                 WriteSplitPane(
@@ -407,8 +437,13 @@ fun WriteZoomedEditorOverlay(
                     onRotateCw = { canvasViewRef?.rotateSelectedStrokes(15f) },
                     onApplyStyle = { canvasViewRef?.applyCurrentStyleToSelection() },
                     onConvertToText = {
-                        ocrDraftText = canvasViewRef?.recognizeSelectionOcr().orEmpty()
-                        showOcrDialog = true
+                        val cv = canvasViewRef
+                        if (cv != null) {
+                            scope.launch {
+                                ocrDraftText = withContext(Dispatchers.Default) { cv.recognizeSelectionOcr() }
+                                showOcrDialog = true
+                            }
+                        }
                     },
                     onDelete = { canvasViewRef?.deleteSelectedStrokes() },
                     onClearSelection = { canvasViewRef?.clearSelection() },
@@ -477,6 +512,9 @@ fun WriteZoomedEditorOverlay(
 
             // B2: Canvas Minimap / Viewport navigator
             canvasViewRef?.takeIf { showMinimap }?.let { cv ->
+                // Read viewportTick so panning/zooming live-updates the minimap indicator.
+                @Suppress("UNUSED_VARIABLE")
+                val tick = viewportTick
                 Box(
                     modifier = Modifier
                         .align(if (leftHanded) Alignment.BottomStart else Alignment.BottomEnd)

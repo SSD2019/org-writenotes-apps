@@ -295,10 +295,6 @@ object WriteNativeBridge {
     external fun nativeSetTemplateImageOpacity(handle: Long, opacity: Float): Boolean
 }
 
-/** D4: pages above this many pixels are rendered in viewport-sized tiles. */
-private const val LARGE_CANVAS_PIXELS = 16_000_000L
-private const val TILE_MARGIN_PX = 256
-
 /**
  * Embedded and Zoomable Stylus Labs Write canvas view for an Org-mode `.svgz` ink block.
  */
@@ -310,14 +306,21 @@ class WriteCanvasBlockView(
     private var yRuling: Int = 40,
     val isZoomedMode: Boolean = false,
     adoptFromView: WriteCanvasBlockView? = null,
-    private val onStrokeCommitted: (pathXml: String, width: Int, height: Int, exportSvgzBase64: (Boolean) -> String) -> Unit,
-    private val onHeightExpanded: (newHeightPx: Int) -> Unit,
+    var onStrokeCommitted: (pathXml: String, width: Int, height: Int, exportSvgzBase64: (Boolean) -> String) -> Unit,
+    var onHeightExpanded: (newHeightPx: Int) -> Unit,
     var onSelectionChanged: ((WriteSelectionState) -> Unit)? = null,
     var onViewportChanged: ((zoomScale: Float, canUndo: Boolean, canRedo: Boolean, pageSetup: WritePageSetupState) -> Unit)? = null,
     var onCanvasActivated: (() -> Unit)? = null,
     var onFlushPendingChanges: ((width: Int, height: Int, svgzBase64: String) -> Unit)? = null,
     var onLaserPoint: ((x: Float, y: Float) -> Unit)? = null
 ) : View(context) {
+
+    companion object {
+        private val exportExecutor: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+                Thread(r, "write-native-io").apply { isDaemon = true }
+            }
+    }
 
     private enum class SelectionTransformInteraction {
         NONE,
@@ -328,8 +331,26 @@ class WriteCanvasBlockView(
 
     private val strokeSmoother = StrokeTuning.Smoother()
     private val nativeLock = Any()
-    private val exportExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "write-native-io").apply { isDaemon = true }
+
+    /** Acquires `this.nativeLock` and `other.nativeLock` in a deterministic global order to prevent deadlocks. */
+    private inline fun <T> withOrderedNativeLocks(other: WriteCanvasBlockView, block: () -> T): T {
+        if (this === other) return synchronized(nativeLock, block)
+        val idA = System.identityHashCode(this.nativeLock)
+        val idB = System.identityHashCode(other.nativeLock)
+        val first: Any
+        val second: Any
+        if (idA <= idB) {
+            first = this.nativeLock
+            second = other.nativeLock
+        } else {
+            first = other.nativeLock
+            second = this.nativeLock
+        }
+        return synchronized(first) {
+            synchronized(second) {
+                block()
+            }
+        }
     }
     private var nativeHandle: Long = 0L
     private var hasUncommittedChanges: Boolean = false
@@ -444,12 +465,12 @@ class WriteCanvasBlockView(
             if (!isOnyxRawStrokeInProgress) return
             val snappedX = snapX(screenToCanvasX(screenX))
             val snappedY = snapY(screenToCanvasY(screenY))
-            val (smoothX, smoothY) = strokeSmoother.apply(snappedX, snappedY)
+            strokeSmoother.update(snappedX, snappedY)
             if (nativeHandle != 0L) {
                 WriteNativeBridge.nativeMoveStroke(
                     nativeHandle,
-                    smoothX,
-                    smoothY,
+                    strokeSmoother.sx,
+                    strokeSmoother.sy,
                     StrokeTuning.curve(pressure),
                     tiltX,
                     tiltY,
@@ -475,7 +496,10 @@ class WriteCanvasBlockView(
             freeEraseLastX = cx
             freeEraseLastY = cy
             val eraseRadius = if (toolMode == StylusToolMode.ERASER_FREE) 18f else 22f
-            activeEraserCursor = Triple(cx, cy, eraseRadius)
+            hasActiveEraserCursor = true
+            eraserCursorX = cx
+            eraserCursorY = cy
+            eraserCursorRadius = eraseRadius
             anyErasedInGesture = false
             if (nativeHandle != 0L) {
                 val eraseModeCode = when (toolMode) {
@@ -501,7 +525,10 @@ class WriteCanvasBlockView(
                 freeEraseLastY = cy
             }
             val eraseRadius = if (toolMode == StylusToolMode.ERASER_FREE) 18f else 22f
-            activeEraserCursor = Triple(cx, cy, eraseRadius)
+            hasActiveEraserCursor = true
+            eraserCursorX = cx
+            eraserCursorY = cy
+            eraserCursorRadius = eraseRadius
             if (nativeHandle != 0L) {
                 val eraseModeCode = when (toolMode) {
                     StylusToolMode.ERASER_RULED -> 1
@@ -523,7 +550,7 @@ class WriteCanvasBlockView(
         override fun onRawEraseEnd() {
             isOnyxRawEraseInProgress = false
             OnyxEInkBridge.exitFastPanModeAndRefresh(this@WriteCanvasBlockView)
-            activeEraserCursor = null
+            hasActiveEraserCursor = false
             freeEraseLastX = 0f
             freeEraseLastY = 0f
             invalidate()
@@ -553,7 +580,10 @@ class WriteCanvasBlockView(
             refreshOnyxLimit()
         }
 
-    private var lastOnyxLimitKey: Pair<Rect, List<Rect>>? = null
+    private var hasLastOnyxLimit: Boolean = false
+    private val lastOnyxVisRect = Rect()
+    private val lastOnyxExcludes = ArrayList<Rect>()
+    private val tmpOnyxVisRect = Rect()
     private val onyxLocScratch = IntArray(2)
 
     /**
@@ -573,7 +603,7 @@ class WriteCanvasBlockView(
     private fun refreshOnyxLimit() {
         val session = onyxRawSession ?: return
         if (isOnyxRawStrokeInProgress || isOnyxRawEraseInProgress) return
-        val vis = Rect()
+        val vis = tmpOnyxVisRect
         if (!getLocalVisibleRect(vis) || vis.isEmpty) return
         getLocationInWindow(onyxLocScratch)
         val ox = onyxLocScratch[0]
@@ -581,13 +611,47 @@ class WriteCanvasBlockView(
         rawClipWindowRect?.let { c ->
             if (!vis.intersect(c.left - ox, c.top - oy, c.right - ox, c.bottom - oy)) return
         }
-        val excludes = rawExcludeWindowRects
-            .map { Rect(it.left - ox, it.top - oy, it.right - ox, it.bottom - oy) }
-            .filter { Rect.intersects(it, vis) }
-        val key = Rect(vis) to excludes
-        if (key == lastOnyxLimitKey) return
-        lastOnyxLimitKey = key
-        session.applyLimitRect(vis, excludes)
+        // Check if visible rect and intersecting exclude rects are unchanged without allocating.
+        var unchanged = hasLastOnyxLimit && vis == lastOnyxVisRect
+        if (unchanged) {
+            var matchIdx = 0
+            for (i in rawExcludeWindowRects.indices) {
+                val it = rawExcludeWindowRects[i]
+                val l = it.left - ox
+                val t = it.top - oy
+                val r = it.right - ox
+                val b = it.bottom - oy
+                if (l < vis.right && r > vis.left && t < vis.bottom && b > vis.top) {
+                    if (matchIdx >= lastOnyxExcludes.size) {
+                        unchanged = false
+                        break
+                    }
+                    val prev = lastOnyxExcludes[matchIdx]
+                    if (prev.left != l || prev.top != t || prev.right != r || prev.bottom != b) {
+                        unchanged = false
+                        break
+                    }
+                    matchIdx++
+                }
+            }
+            if (unchanged && matchIdx != lastOnyxExcludes.size) unchanged = false
+        }
+        if (unchanged) return
+
+        lastOnyxVisRect.set(vis)
+        lastOnyxExcludes.clear()
+        for (i in rawExcludeWindowRects.indices) {
+            val it = rawExcludeWindowRects[i]
+            val l = it.left - ox
+            val t = it.top - oy
+            val r = it.right - ox
+            val b = it.bottom - oy
+            if (l < vis.right && r > vis.left && t < vis.bottom && b > vis.top) {
+                lastOnyxExcludes.add(Rect(l, t, r, b))
+            }
+        }
+        hasLastOnyxLimit = true
+        session.applyLimitRect(Rect(vis), lastOnyxExcludes.toList())
     }
 
     private val onyxLimitPreDraw = android.view.ViewTreeObserver.OnPreDrawListener {
@@ -715,8 +779,11 @@ class WriteCanvasBlockView(
     private var selPreviewScaleY = 1f
     private var selPreviewRotateRad = 0f
 
-    private var activeMarqueeStart: Pair<Float, Float>? = null
-    private var activeMarqueeCurrent: Pair<Float, Float>? = null
+    private var hasActiveMarquee: Boolean = false
+    private var marqueeStartX: Float = 0f
+    private var marqueeStartY: Float = 0f
+    private var marqueeCurrX: Float = 0f
+    private var marqueeCurrY: Float = 0f
     private val activeLassoPoints = mutableListOf<Float>()
     private val activeLassoPath = Path()
 
@@ -727,7 +794,10 @@ class WriteCanvasBlockView(
 
     private var freeEraseLastX: Float = 0f
     private var freeEraseLastY: Float = 0f
-    private var activeEraserCursor: Triple<Float, Float, Float>? = null
+    private var hasActiveEraserCursor: Boolean = false
+    private var eraserCursorX: Float = 0f
+    private var eraserCursorY: Float = 0f
+    private var eraserCursorRadius: Float = 0f
     private var isHardwareErasingActive: Boolean = false
     // Last time the barrel button was seen held (hover or touch); 0 = known released. Bridges single-event
     // dropouts and a first DOWN that arrives before the button bit does.
@@ -996,63 +1066,30 @@ class WriteCanvasBlockView(
         return bmpW to bmpH
     }
 
-    // --- D4: tiled rendering for very large pages -------------------------------------------
-    // Above LARGE_CANVAS_PIXELS the page is no longer rasterised in one piece (a 1200x40000 page
-    // would need ~190 MB). Only the visible region plus a margin is rendered, and re-rendered when
-    // the viewport leaves it.
-    private var tileOriginX = 0
-    private var tileOriginY = 0
-    private var tileRefreshPending = false
-
-    private fun isTiled(): Boolean =
-        isZoomedMode && canvasWidthPx.toLong() * canvasHeightPx.toLong() > LARGE_CANVAS_PIXELS
-
-    private fun visibleCanvasRect(): RectF {
-        val z = if (zoomScale > 0f) zoomScale else 1f
-        return RectF(
-            (-panOffsetX / z).coerceAtLeast(0f),
-            (-panOffsetY / z).coerceAtLeast(0f),
-            ((width - panOffsetX) / z).coerceAtMost(canvasWidthPx.toFloat()),
-            ((height - panOffsetY) / z).coerceAtMost(canvasHeightPx.toFloat())
-        )
-    }
-
-    /** Returns [originX, originY, tileWidth, tileHeight] in page pixels. */
-    private fun desiredTile(): IntArray {
-        val vis = visibleCanvasRect()
-        val tw = minOf(canvasWidthPx, (vis.width() + 2 * TILE_MARGIN_PX).toInt().coerceAtLeast(256))
-        val th = minOf(canvasHeightPx, (vis.height() + 2 * TILE_MARGIN_PX).toInt().coerceAtLeast(256))
-        val ox = (vis.left - TILE_MARGIN_PX).toInt().coerceIn(0, (canvasWidthPx - tw).coerceAtLeast(0))
-        val oy = (vis.top - TILE_MARGIN_PX).toInt().coerceIn(0, (canvasHeightPx - th).coerceAtLeast(0))
-        return intArrayOf(ox, oy, tw, th)
-    }
-
-    private fun tileCoversViewport(): Boolean {
-        val bmp = backingBitmap ?: return false
-        val vis = visibleCanvasRect()
-        return vis.left >= tileOriginX && vis.top >= tileOriginY &&
-            vis.right <= tileOriginX + bmp.width && vis.bottom <= tileOriginY + bmp.height
-    }
-
-    private fun scheduleTileRefresh() {
-        if (tileRefreshPending) return
-        tileRefreshPending = true
-        post {
-            tileRefreshPending = false
-            synchronized(nativeLock) { refreshBackingBitmap() }
-        }
-    }
-
     private fun ensureBackingBitmap(): Bitmap {
         val (bmpW, bmpH) = computeTargetBitmapDims(canvasWidthPx, canvasHeightPx)
         val existing = backingBitmap
-        if (existing != null && existing.width == bmpW && existing.height == bmpH) {
+        if (existing != null && !existing.isRecycled && existing.width == bmpW && existing.height == bmpH) {
             return existing
         }
         existing?.recycle()
-        val created = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-        backingBitmap = created
-        return created
+        backingBitmap = null
+        var curW = bmpW
+        var curH = bmpH
+        var curScale = backingScale
+        while (true) {
+            try {
+                val created = Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888)
+                backingScale = curScale
+                backingBitmap = created
+                return created
+            } catch (oom: OutOfMemoryError) {
+                if (curScale <= 0.125f || curW <= 128 || curH <= 128) throw oom
+                curScale *= 0.5f
+                curW = (curW / 2).coerceAtLeast(100)
+                curH = (curH / 2).coerceAtLeast(100)
+            }
+        }
     }
 
     private fun invalidateOverviewFull() {
@@ -1299,8 +1336,19 @@ class WriteCanvasBlockView(
         onViewportChanged?.invoke(zoomScale, canUndoNow(), canRedoNow(), queryPageSetupState())
     }
 
+    private var lastPanNotifyMs: Long = 0L
+
     private fun notifyZoomOnlyUpdated() {
+        lastPanNotifyMs = android.os.SystemClock.uptimeMillis()
         onViewportChanged?.invoke(zoomScale, cachedCanUndo, cachedCanRedo, cachedPageSetup)
+    }
+
+    private fun notifyPanUpdatedThrottled() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastPanNotifyMs >= 50L) {
+            lastPanNotifyMs = now
+            onViewportChanged?.invoke(zoomScale, cachedCanUndo, cachedCanRedo, cachedPageSetup)
+        }
     }
 
     private fun updateSelectionFromBounds(count: Int, bounds4: FloatArray) {
@@ -1373,12 +1421,13 @@ class WriteCanvasBlockView(
             }
             if (loaded) {
                 mainHandler.post {
-                    synchronized(nativeLock) {
+                    val peer = synchronized(nativeLock) {
                         refreshBackingBitmap()
-                        adoptedPeer?.let { peer ->
-                            synchronized(peer.nativeLock) {
-                                peer.refreshBackingBitmap()
-                            }
+                        adoptedPeer
+                    }
+                    peer?.let { p ->
+                        synchronized(p.nativeLock) {
+                            p.refreshBackingBitmap()
                         }
                     }
                 }
@@ -1424,7 +1473,7 @@ class WriteCanvasBlockView(
             } catch (_: Exception) {
                 cachedDetachedSvgzBase64.orEmpty()
             }
-            post { onResult(result) }
+            mainHandler.post { onResult(result) }
         }
     }
 
@@ -1440,10 +1489,19 @@ class WriteCanvasBlockView(
             WriteNativeBridge.nativeRenderToBitmap(nativeHandle, bmp)
             bmp
         } else {
-            backingBitmap?.let { src ->
+            val src = backingBitmap
+            if (src != null && !src.isRecycled) {
                 val canvas = Canvas(bmp)
-                canvas.drawBitmap(src, 0f, 0f, null)
+                canvas.drawBitmap(
+                    src,
+                    null,
+                    RectF(0f, 0f, canvasWidthPx.toFloat(), canvasHeightPx.toFloat()),
+                    bitmapPaint
+                )
                 bmp
+            } else {
+                bmp.recycle()
+                null
             }
         }
     }
@@ -1457,84 +1515,89 @@ class WriteCanvasBlockView(
         source: WriteCanvasBlockView,
         transferBitmapOwnership: Boolean = false
     ): Boolean {
-        val srcHandle = source.nativeHandle
-        if (!WriteNativeBridge.isNativeLoaded || srcHandle == 0L) return false
-        if (srcHandle != nativeHandle) {
-            WriteNativeBridge.nativeRetainSession(srcHandle)
-            if (nativeHandle != 0L) {
-                WriteNativeBridge.nativeDestroySession(nativeHandle)
-            }
-            nativeHandle = srcHandle
-        }
-
-        adoptedPeer = source
-        source.adoptedPeer = this
-        lastSyncedSvgzBase64 = source.lastSyncedSvgzBase64
-        cachedDetachedSvgzBase64 = source.cachedDetachedSvgzBase64
-
-        canvasWidthPx = source.canvasWidthPx
-        canvasHeightPx = source.canvasHeightPx
-        xRuling = source.xRuling
-        yRuling = source.yRuling
-        cachedPageSetup = source.cachedPageSetup
-        cachedCanUndo = source.cachedCanUndo
-        cachedCanRedo = source.cachedCanRedo
-        backingScale = source.backingScale
-
-        val srcBmp = source.backingBitmap
-        if (srcBmp != null && !srcBmp.isRecycled) {
-            if (transferBitmapOwnership) {
-                if (backingBitmap !== srcBmp) {
-                    backingBitmap?.recycle()
-                    backingBitmap = srcBmp
+        if (!WriteNativeBridge.isNativeLoaded) return false
+        val adopted = withOrderedNativeLocks(source) {
+            val srcHandle = source.nativeHandle
+            if (srcHandle == 0L) return@withOrderedNativeLocks false
+            if (srcHandle != nativeHandle) {
+                WriteNativeBridge.nativeRetainSession(srcHandle)
+                if (nativeHandle != 0L) {
+                    WriteNativeBridge.nativeDestroySession(nativeHandle)
                 }
-                source.backingBitmap = null
+                nativeHandle = srcHandle
+            }
 
-                val srcOv = source.overviewBitmap
-                if (srcOv != null && !srcOv.isRecycled) {
-                    if (overviewBitmap !== srcOv) {
-                        overviewBitmap?.recycle()
-                        overviewBitmap = srcOv
-                        overviewCanvas = source.overviewCanvas
+            adoptedPeer = source
+            source.adoptedPeer = this
+            lastSyncedSvgzBase64 = source.lastSyncedSvgzBase64
+            cachedDetachedSvgzBase64 = source.cachedDetachedSvgzBase64
+            hasUncommittedChanges = source.hasUncommittedChanges
+
+            canvasWidthPx = source.canvasWidthPx
+            canvasHeightPx = source.canvasHeightPx
+            xRuling = source.xRuling
+            yRuling = source.yRuling
+            cachedPageSetup = source.cachedPageSetup
+            cachedCanUndo = source.cachedCanUndo
+            cachedCanRedo = source.cachedCanRedo
+            backingScale = source.backingScale
+
+            val srcBmp = source.backingBitmap
+            if (srcBmp != null && !srcBmp.isRecycled) {
+                if (transferBitmapOwnership) {
+                    if (backingBitmap !== srcBmp) {
+                        backingBitmap?.recycle()
+                        backingBitmap = srcBmp
                     }
-                    source.overviewBitmap = null
-                    source.overviewCanvas = null
-                    overviewDirty = source.overviewDirty
-                    overviewDirtyRect.set(source.overviewDirtyRect)
+                    source.backingBitmap = null
+
+                    val srcOv = source.overviewBitmap
+                    if (srcOv != null && !srcOv.isRecycled) {
+                        if (overviewBitmap !== srcOv) {
+                            overviewBitmap?.recycle()
+                            overviewBitmap = srcOv
+                            overviewCanvas = source.overviewCanvas
+                        }
+                        source.overviewBitmap = null
+                        source.overviewCanvas = null
+                        overviewDirty = source.overviewDirty
+                        overviewDirtyRect.set(source.overviewDirtyRect)
+                    } else {
+                        invalidateOverviewFull()
+                    }
                 } else {
+                    val existing = backingBitmap
+                    if (existing != null && !existing.isRecycled &&
+                        existing.width == srcBmp.width && existing.height == srcBmp.height
+                    ) {
+                        Canvas(existing).drawBitmap(srcBmp, 0f, 0f, null)
+                    } else {
+                        existing?.recycle()
+                        backingBitmap = srcBmp.copy(Bitmap.Config.ARGB_8888, true)
+                    }
                     invalidateOverviewFull()
                 }
             } else {
-                val existing = backingBitmap
-                if (existing != null && !existing.isRecycled &&
-                    existing.width == srcBmp.width && existing.height == srcBmp.height
-                ) {
-                    Canvas(existing).drawBitmap(srcBmp, 0f, 0f, null)
-                } else {
-                    existing?.recycle()
-                    backingBitmap = srcBmp.copy(Bitmap.Config.ARGB_8888, true)
-                }
-                invalidateOverviewFull()
+                refreshBackingBitmap()
             }
-        } else {
-            refreshBackingBitmap()
-        }
 
-        WriteNativeBridge.nativeClearSelection(nativeHandle)
+            WriteNativeBridge.nativeClearSelection(nativeHandle)
+            WriteNativeBridge.nativeSetPen(
+                nativeHandle,
+                penColorArgb,
+                penWidthPx,
+                pressureSensitive && toolMode == StylusToolMode.PEN,
+                if (toolMode == StylusToolMode.HIGHLIGHTER) WritePenTip.FLAT.nativeCode else penTip.nativeCode,
+                snapToGrid,
+                lineDrawing,
+                penChiselAngle
+            )
+            true
+        }
+        if (!adopted) return false
+
         selectionState = WriteSelectionState()
         onSelectionChanged?.invoke(selectionState)
-
-        WriteNativeBridge.nativeSetPen(
-            nativeHandle,
-            penColorArgb,
-            penWidthPx,
-            pressureSensitive && toolMode == StylusToolMode.PEN,
-            if (toolMode == StylusToolMode.HIGHLIGHTER) WritePenTip.FLAT.nativeCode else penTip.nativeCode,
-            snapToGrid,
-            lineDrawing,
-            penChiselAngle
-        )
-
         onHeightExpanded(canvasHeightPx)
         notifyViewportUpdated()
         invalidate()
@@ -1547,9 +1610,14 @@ class WriteCanvasBlockView(
      * compression never blocks the UI thread or races with `onDetachedFromWindow()`.
      */
     private fun createDeferredSvgzExporter(): (Boolean) -> String {
-        val h = nativeHandle
-        if (h == 0L) return { "" }
-        WriteNativeBridge.nativeRetainSession(h)
+        val h = synchronized(nativeLock) {
+            hasUncommittedChanges = true
+            adoptedPeer?.hasUncommittedChanges = true
+            val cur = nativeHandle
+            if (cur == 0L) return { "" }
+            WriteNativeBridge.nativeRetainSession(cur)
+            cur
+        }
         val released = java.util.concurrent.atomic.AtomicBoolean(false)
         return { shouldExport ->
             try {
@@ -1557,10 +1625,16 @@ class WriteCanvasBlockView(
                     val bytes = WriteNativeBridge.nativeExportSvgz(h)
                     if (bytes != null && bytes.isNotEmpty()) {
                         val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                        lastSyncedSvgzBase64 = encoded
-                        cachedDetachedSvgzBase64 = encoded
-                        adoptedPeer?.lastSyncedSvgzBase64 = encoded
-                        adoptedPeer?.cachedDetachedSvgzBase64 = encoded
+                        synchronized(nativeLock) {
+                            lastSyncedSvgzBase64 = encoded
+                            cachedDetachedSvgzBase64 = encoded
+                            hasUncommittedChanges = false
+                            adoptedPeer?.let { peer ->
+                                peer.lastSyncedSvgzBase64 = encoded
+                                peer.cachedDetachedSvgzBase64 = encoded
+                                peer.hasUncommittedChanges = false
+                            }
+                        }
                         encoded
                     } else {
                         ""
@@ -1693,6 +1767,7 @@ class WriteCanvasBlockView(
         if (!isZoomedMode || height <= 0) return
         val step = (height * 0.8f) * direction
         panOffsetY -= step
+        clampPan()
         notifyZoomOnlyUpdated()
         OnyxEInkBridge.requestCleanRefresh(this)
     }
@@ -1960,12 +2035,22 @@ class WriteCanvasBlockView(
     }
 
     fun recognizeSelectionOcr(): String {
-        if (nativeHandle == 0L) return ""
-        val svgFrag = if (selectionState.hasSelection) {
-            WriteNativeBridge.nativeCopySelectionSvg(nativeHandle)
-        } else {
-            val bytes = WriteNativeBridge.nativeExportSvgz(nativeHandle) ?: return ""
-            HandwritingOcrEngine.decompressSvgBytes(bytes)
+        val hasSel = selectionState.hasSelection
+        val h = synchronized(nativeLock) {
+            val cur = nativeHandle
+            if (cur == 0L) return ""
+            WriteNativeBridge.nativeRetainSession(cur)
+            cur
+        }
+        val svgFrag = try {
+            if (hasSel) {
+                WriteNativeBridge.nativeCopySelectionSvg(h)
+            } else {
+                val bytes = WriteNativeBridge.nativeExportSvgz(h) ?: return ""
+                HandwritingOcrEngine.decompressSvgBytes(bytes)
+            }
+        } finally {
+            WriteNativeBridge.nativeDestroySession(h)
         }
         return HandwritingOcrEngine.recognizeSvgFragment(svgFrag)
     }
@@ -2369,6 +2454,7 @@ class WriteCanvasBlockView(
                             panOffsetX += (avgX - panLastTouchX)
                             panOffsetY += (avgY - panLastTouchY)
                             clampPan()
+                            notifyPanUpdatedThrottled()
                             invalidate()
                         } else {
                             OnyxEInkBridge.enterFastPanMode(this)
@@ -2382,6 +2468,7 @@ class WriteCanvasBlockView(
                     ) {
                         if (isPanningGesture) {
                             isPanningGesture = false
+                            notifyZoomOnlyUpdated()
                             syncOnyxRawDrawingState()
                             OnyxEInkBridge.exitFastPanModeAndRefresh(this)
                         }
@@ -2404,7 +2491,7 @@ class WriteCanvasBlockView(
         val targetPointerIndex = if (hasStylus) stylusPointerIndex else 0
 
         val action = when (event.actionMasked) {
-            MotionEvent.ACTION_BUTTON_PRESS -> if (event.pressure > 0f) MotionEvent.ACTION_DOWN else event.actionMasked
+            MotionEvent.ACTION_BUTTON_PRESS -> if (event.getPressure(targetPointerIndex) > 0f) MotionEvent.ACTION_DOWN else event.actionMasked
             MotionEvent.ACTION_BUTTON_RELEASE -> MotionEvent.ACTION_UP
             MotionEvent.ACTION_POINTER_DOWN -> if (hasStylus && event.actionIndex == stylusPointerIndex) MotionEvent.ACTION_DOWN else event.actionMasked
             MotionEvent.ACTION_POINTER_UP -> if (hasStylus && event.actionIndex == stylusPointerIndex) MotionEvent.ACTION_UP else event.actionMasked
@@ -2510,6 +2597,7 @@ class WriteCanvasBlockView(
                         clampPan()
                         panLastTouchX = touchX
                         panLastTouchY = touchY
+                        notifyPanUpdatedThrottled()
                         invalidateThrottled()
                     }
                     return true
@@ -2517,6 +2605,7 @@ class WriteCanvasBlockView(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (isPanningGesture) {
                         isPanningGesture = false
+                        notifyZoomOnlyUpdated()
                         syncOnyxRawDrawingState()
                         OnyxEInkBridge.exitFastPanModeAndRefresh(this)
                     }
@@ -2528,8 +2617,8 @@ class WriteCanvasBlockView(
 
         val cx = screenToCanvasX(touchX)
         val cy = screenToCanvasY(touchY)
-        val pressure = StrokeTuning.curve(event.pressure)
-        val tiltX = StrokeTuning.tilt(event.getAxisValue(MotionEvent.AXIS_TILT))
+        val pressure = StrokeTuning.curve(event.getPressure(targetPointerIndex))
+        val tiltX = StrokeTuning.tilt(event.getAxisValue(MotionEvent.AXIS_TILT, targetPointerIndex))
         val ts = event.eventTime.toDouble()
 
         // 1. Check if interacting with an active selection box (Translate, Scale Corner, or Rotate Handle)
@@ -2663,7 +2752,7 @@ class WriteCanvasBlockView(
             (isHardwareErasingActive && !isHardwareEraser)
         if (isHardwareButtonRelease && isHardwareErasingActive) {
             isHardwareErasingActive = false
-            activeEraserCursor = null
+            hasActiveEraserCursor = false
             freeEraseLastX = 0f
             freeEraseLastY = 0f
             invalidate()
@@ -2673,7 +2762,7 @@ class WriteCanvasBlockView(
                 onStrokeCommitted("<erase/>", canvasWidthPx, canvasHeightPx, createDeferredSvgzExporter())
             }
             // If stylus is still in contact with the screen, immediately start drawing in pen mode
-            if (event.pressure > 0.01f && (toolMode == StylusToolMode.PEN || toolMode == StylusToolMode.HIGHLIGHTER)) {
+            if (event.getPressure(targetPointerIndex) > 0.01f && (toolMode == StylusToolMode.PEN || toolMode == StylusToolMode.HIGHLIGHTER)) {
                 val snappedX = snapX(cx)
                 val snappedY = snapY(cy)
                 liveStrokeStartX = snappedX
@@ -2734,7 +2823,10 @@ class WriteCanvasBlockView(
                     OnyxEInkBridge.enterFastPanMode(this)
                     freeEraseLastX = cx
                     freeEraseLastY = cy
-                    activeEraserCursor = Triple(cx, cy, eraseRadius)
+                    hasActiveEraserCursor = true
+                    eraserCursorX = cx
+                    eraserCursorY = cy
+                    eraserCursorRadius = eraseRadius
                     anyErasedInGesture = false
                     if (nativeHandle != 0L) {
                         val erased = WriteNativeBridge.nativeEraseSegmentDirty(
@@ -2769,7 +2861,10 @@ class WriteCanvasBlockView(
                         freeEraseLastX = cx
                         freeEraseLastY = cy
                     }
-                    activeEraserCursor = Triple(cx, cy, eraseRadius)
+                    hasActiveEraserCursor = true
+                    eraserCursorX = cx
+                    eraserCursorY = cy
+                    eraserCursorRadius = eraseRadius
                     if (nativeHandle != 0L) {
                         var batchErased = false
                         var dLeft = 1e9f
@@ -2779,8 +2874,8 @@ class WriteCanvasBlockView(
 
                         val histSize = event.historySize
                         for (h in 0 until histSize) {
-                            val hx = screenToCanvasX(event.getHistoricalX(h))
-                            val hy = screenToCanvasY(event.getHistoricalY(h))
+                            val hx = screenToCanvasX(event.getHistoricalX(targetPointerIndex, h))
+                            val hy = screenToCanvasY(event.getHistoricalY(targetPointerIndex, h))
                             if (WriteNativeBridge.nativeEraseSegmentDirty(
                                     nativeHandle,
                                     freeEraseLastX,
@@ -2838,7 +2933,7 @@ class WriteCanvasBlockView(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isHardwareErasingActive = false
                     lastEraserButtonMs = 0L
-                    activeEraserCursor = null
+                    hasActiveEraserCursor = false
                     freeEraseLastX = 0f
                     freeEraseLastY = 0f
                     OnyxEInkBridge.exitFastPanModeAndRefresh(this)
@@ -2873,8 +2968,11 @@ class WriteCanvasBlockView(
                         activeLassoPath.reset()
                         activeLassoPath.moveTo(cx, cy)
                     } else {
-                        activeMarqueeStart = cx to cy
-                        activeMarqueeCurrent = cx to cy
+                        hasActiveMarquee = true
+                        marqueeStartX = cx
+                        marqueeStartY = cy
+                        marqueeCurrX = cx
+                        marqueeCurrY = cy
                     }
                     invalidate()
                     return true
@@ -2885,7 +2983,8 @@ class WriteCanvasBlockView(
                         activeLassoPoints.add(cy)
                         activeLassoPath.lineTo(cx, cy)
                     } else {
-                        activeMarqueeCurrent = cx to cy
+                        marqueeCurrX = cx
+                        marqueeCurrY = cy
                     }
                     invalidate()
                     return true
@@ -2905,27 +3004,23 @@ class WriteCanvasBlockView(
                                 }
                             }
                             StylusToolMode.SELECT_RECT -> {
-                                val start = activeMarqueeStart
-                                val end = activeMarqueeCurrent
-                                if (start != null && end != null) {
+                                if (hasActiveMarquee) {
                                     count = WriteNativeBridge.nativeSelectRect(
                                         nativeHandle,
-                                        start.first,
-                                        start.second,
-                                        end.first,
-                                        end.second,
+                                        marqueeStartX,
+                                        marqueeStartY,
+                                        marqueeCurrX,
+                                        marqueeCurrY,
                                         bounds
                                     )
                                 }
                             }
                             StylusToolMode.SELECT_RULED -> {
-                                val start = activeMarqueeStart
-                                val end = activeMarqueeCurrent
-                                if (start != null && end != null) {
+                                if (hasActiveMarquee) {
                                     count = WriteNativeBridge.nativeSelectRuled(
                                         nativeHandle,
-                                        start.second,
-                                        end.second,
+                                        marqueeStartY,
+                                        marqueeCurrY,
                                         bounds
                                     )
                                 }
@@ -2935,8 +3030,7 @@ class WriteCanvasBlockView(
                     }
                     activeLassoPoints.clear()
                     activeLassoPath.reset()
-                    activeMarqueeStart = null
-                    activeMarqueeCurrent = null
+                    hasActiveMarquee = false
                     updateSelectionFromBounds(count, bounds)
                     return true
                 }
@@ -3111,10 +3205,12 @@ class WriteCanvasBlockView(
                     val buf = strokeBatchBuf
 
                     for (h in 0 until histSize) {
-                        val rawHx = snapX(screenToCanvasX(event.getHistoricalX(h)))
-                        val rawHy = snapY(screenToCanvasY(event.getHistoricalY(h)))
-                        val (hx, hy) = strokeSmoother.apply(rawHx, rawHy)
-                        val hp = StrokeTuning.curve(event.getHistoricalPressure(h))
+                        val rawHx = snapX(screenToCanvasX(event.getHistoricalX(targetPointerIndex, h)))
+                        val rawHy = snapY(screenToCanvasY(event.getHistoricalY(targetPointerIndex, h)))
+                        strokeSmoother.update(rawHx, rawHy)
+                        val hx = strokeSmoother.sx
+                        val hy = strokeSmoother.sy
+                        val hp = StrokeTuning.curve(event.getHistoricalPressure(targetPointerIndex, h))
                         val hts = event.getHistoricalEventTime(h).toDouble()
 
                         val midX = (liveStrokeLastX + hx) * 0.5f
@@ -3139,7 +3235,9 @@ class WriteCanvasBlockView(
                         buf[base + 5] = hts.toFloat()
                     }
 
-                    val (smoothX, smoothY) = strokeSmoother.apply(snappedX, snappedY)
+                    strokeSmoother.update(snappedX, snappedY)
+                    val smoothX = strokeSmoother.sx
+                    val smoothY = strokeSmoother.sy
                     val midX = (liveStrokeLastX + smoothX) * 0.5f
                     val midY = (liveStrokeLastY + smoothY) * 0.5f
                     reusableLiveStrokePath.quadTo(liveStrokeLastX, liveStrokeLastY, midX, midY)
@@ -3360,9 +3458,9 @@ class WriteCanvasBlockView(
         }
 
         // Active eraser ring cursor preview
-        activeEraserCursor?.let { (ex, ey, er) ->
-            canvas.drawCircle(ex, ey, er, selectionFillPaint)
-            canvas.drawCircle(ex, ey, er, selectionBorderPaint)
+        if (hasActiveEraserCursor) {
+            canvas.drawCircle(eraserCursorX, eraserCursorY, eraserCursorRadius, selectionFillPaint)
+            canvas.drawCircle(eraserCursorX, eraserCursorY, eraserCursorRadius, selectionBorderPaint)
         }
 
         // Active Selection Bounding Box + 4 Scale Corner Handles + Top Rotation Handle
@@ -3403,26 +3501,24 @@ class WriteCanvasBlockView(
             canvas.drawPath(activeLassoPath, selectionFillPaint)
             canvas.drawPath(activeLassoPath, selectionBorderPaint)
         }
-        val mStart = activeMarqueeStart
-        val mCurr = activeMarqueeCurrent
-        if (mStart != null && mCurr != null) {
-            val rect = if (toolMode == StylusToolMode.SELECT_RULED) {
-                RectF(
+        if (hasActiveMarquee) {
+            if (toolMode == StylusToolMode.SELECT_RULED) {
+                tmpDrawRect.set(
                     0f,
-                    min(mStart.second, mCurr.second),
+                    min(marqueeStartY, marqueeCurrY),
                     canvasWidthPx.toFloat(),
-                    max(mStart.second, mCurr.second)
+                    max(marqueeStartY, marqueeCurrY)
                 )
             } else {
-                RectF(
-                    min(mStart.first, mCurr.first),
-                    min(mStart.second, mCurr.second),
-                    max(mStart.first, mCurr.first),
-                    max(mStart.second, mCurr.second)
+                tmpDrawRect.set(
+                    min(marqueeStartX, marqueeCurrX),
+                    min(marqueeStartY, marqueeCurrY),
+                    max(marqueeStartX, marqueeCurrX),
+                    max(marqueeStartY, marqueeCurrY)
                 )
             }
-            canvas.drawRect(rect, selectionFillPaint)
-            canvas.drawRect(rect, selectionBorderPaint)
+            canvas.drawRect(tmpDrawRect, selectionFillPaint)
+            canvas.drawRect(tmpDrawRect, selectionBorderPaint)
         }
 
         // Active Insert Space Split Guides (Vertical, Horizontal, and Ruled L-Split)
@@ -3479,6 +3575,7 @@ class WriteCanvasBlockView(
         super.onAttachedToWindow()
         // Compose scrolling/layout moves this view without resizing it; track its visible region per frame.
         if (OnyxEInkBridge.isEInkDevice) viewTreeObserver.addOnPreDrawListener(onyxLimitPreDraw)
+        var savedB64ToLoad: String? = null
         synchronized(nativeLock) {
             if (nativeHandle == 0L && WriteNativeBridge.isNativeLoaded) {
                 nativeHandle = WriteNativeBridge.nativeCreateSession(
@@ -3498,13 +3595,15 @@ class WriteCanvasBlockView(
                 )
                 val savedB64 = cachedDetachedSvgzBase64
                 if (!savedB64.isNullOrEmpty()) {
-                    val bytes = Base64.decode(savedB64, Base64.DEFAULT)
-                    WriteNativeBridge.nativeLoadSvgz(nativeHandle, bytes)
-                    applyEInkPaperDefaultsIfNeeded()
+                    // Reset lastSyncedSvgzBase64 so async load reloads into the newly created native session.
+                    lastSyncedSvgzBase64 = null
+                    loadingSvgzBase64 = null
+                    savedB64ToLoad = savedB64
                 }
                 refreshBackingBitmap()
             }
         }
+        savedB64ToLoad?.let { loadFromBase64Svgz(it) }
         if (OnyxEInkBridge.isEInkDevice && onyxRawSession == null) {
             onyxRawSession = OnyxEInkBridge.OnyxRawTouchSession.createIfSupported(this, onyxRawStrokeListener)
             syncOnyxRawDrawingState()
@@ -3513,9 +3612,17 @@ class WriteCanvasBlockView(
 
     override fun onDetachedFromWindow() {
         if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(onyxLimitPreDraw)
-        lastOnyxLimitKey = null
+        hasLastOnyxLimit = false
+        lastOnyxExcludes.clear()
         removeCallbacks(throttledInvalidateRunnable)
         invalidateThrottlePending = false
+        removeCallbacks(holdSnapRunnable)
+        holdSnapTriggered = false
+        cancelRadialHold()
+        removeCallbacks(radialHoldRunnable)
+        if (RadialMenuBus.request?.source === this) {
+            RadialMenuBus.dismiss()
+        }
         onyxDisarmedForEraserButton = false
         removeCallbacks(onyxDeferredSyncTimeout)
         onyxSyncDeferred = false
@@ -3524,13 +3631,52 @@ class WriteCanvasBlockView(
         onyxRawSession?.close()
         onyxRawSession = null
         super.onDetachedFromWindow()
+
+        var flushHandle = 0L
+        var flushW = 0
+        var flushH = 0
+        var flushCb: ((Int, Int, String) -> Unit)? = null
         synchronized(nativeLock) {
-            if (adoptedPeer?.adoptedPeer === this) {
-                adoptedPeer?.adoptedPeer = null
+            val peer = adoptedPeer
+            if (peer?.adoptedPeer === this) {
+                peer.adoptedPeer = null
             }
+            adoptedPeer = null
             if (nativeHandle != 0L) {
+                if (hasUncommittedChanges && peer == null && onFlushPendingChanges != null) {
+                    flushHandle = nativeHandle
+                    WriteNativeBridge.nativeRetainSession(flushHandle)
+                    flushW = canvasWidthPx
+                    flushH = canvasHeightPx
+                    flushCb = onFlushPendingChanges
+                    hasUncommittedChanges = false
+                }
                 WriteNativeBridge.nativeDestroySession(nativeHandle)
                 nativeHandle = 0L
+            }
+        }
+        if (flushHandle != 0L && flushCb != null) {
+            val cb = flushCb
+            exportExecutor.execute {
+                val encoded = try {
+                    val bytes = WriteNativeBridge.nativeExportSvgz(flushHandle)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    } else {
+                        null
+                    }
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    WriteNativeBridge.nativeDestroySession(flushHandle)
+                }
+                if (!encoded.isNullOrEmpty()) {
+                    synchronized(nativeLock) {
+                        cachedDetachedSvgzBase64 = encoded
+                        lastSyncedSvgzBase64 = encoded
+                    }
+                    mainHandler.post { cb?.invoke(flushW, flushH, encoded) }
+                }
             }
         }
         backingBitmap?.recycle()

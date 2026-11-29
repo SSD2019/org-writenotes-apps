@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Base64
 import com.orgwritenotes.model.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,8 +28,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPOutputStream
 
 enum class ConnectionState {
@@ -85,13 +88,27 @@ class EmacsSyncClient(
     /** D3: SQLite cache (snapshots, summaries, offline queue). Null only in context-less unit tests. */
     private val store: OfflineStore? = context?.let { OfflineStore(it) }
     private val offlineMutationQueue = ConcurrentLinkedQueue<QueuedMutation>()
+    private val queueLock = Any()
+    private val flushLock = Any()
+    private val queueSeq = AtomicLong(0)
+    private val queuePersistLock = Any()
+    private var queueWrittenSeq = 0L
+    private val cacheLoaded = CompletableDeferred<Unit>()
+    private val latestSnapshotToSave = AtomicReference<Pair<String, JSONObject>?>(null)
+    private val snapshotSaveRunning = AtomicBoolean(false)
+    private val knownEtags = ConcurrentHashMap<String, String>()
+    private val recoveryJobs = ConcurrentHashMap<String, Job>()
+    private val recoveryCommitSeq = AtomicLong(0)
+    private val inFlightRecoverySeq = ConcurrentHashMap<String, Long>()
+    private val recoveryFileLock = Any()
 
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    private var webSocket: WebSocket? = null
+    @Volatile private var webSocket: WebSocket? = null
+    @Volatile private var sessionEstablished = false
     private val rpcIdGenerator = AtomicInteger(1)
     private val pendingCallbacks = ConcurrentHashMap<Int, (JSONObject) -> Unit>()
     private val pendingErrorCallbacks = ConcurrentHashMap<Int, (String) -> Unit>()
@@ -110,26 +127,27 @@ class EmacsSyncClient(
     }
 
     // --- Auto-reconnect with backoff (D5: paused while app is backgrounded) ---
-    private var lastConnectArgs: Triple<String, Boolean, String?>? = null
-    private var reconnectJob: Job? = null
+    @Volatile private var lastConnectArgs: Triple<String, Boolean, String?>? = null
+    @Volatile private var reconnectJob: Job? = null
     @Volatile private var reconnectAttempt = 0
     @Volatile var reconnectPaused: Boolean = false
         set(value) {
             field = value
-            if (value) reconnectJob?.cancel() else if (!isConnected()) scheduleReconnect(immediate = true)
+            if (value) reconnectJob?.cancel()
+            else if (!isConnectedOrConnecting()) scheduleReconnect(immediate = true)
         }
 
     /** D5: set by the activity's network callback; only gates non-ADB (network) connections. */
     @Volatile var networkAvailable: Boolean = true
         set(value) {
             field = value
-            if (value && !reconnectPaused && !isConnected()) scheduleReconnect(immediate = true)
+            if (value && !reconnectPaused && !isConnectedOrConnecting()) scheduleReconnect(immediate = true)
             else if (!value && lastConnectArgs?.second == false) reconnectJob?.cancel()
         }
 
     private fun scheduleReconnect(immediate: Boolean = false) {
         val args = lastConnectArgs ?: return
-        if (reconnectPaused || isConnected()) return
+        if (reconnectPaused || isConnectedOrConnecting()) return
         if (!args.second && !networkAvailable) return
         reconnectJob?.cancel()
         val wait = if (immediate) 0L
@@ -137,7 +155,7 @@ class EmacsSyncClient(
         reconnectAttempt++
         reconnectJob = scope.launch {
             delay(wait)
-            if (!reconnectPaused && !isConnected()) connect(args.first, args.second, args.third)
+            if (!reconnectPaused && !isConnectedOrConnecting()) connect(args.first, args.second, args.third)
         }
     }
 
@@ -177,10 +195,11 @@ class EmacsSyncClient(
         _pendingSharedImageBytes.value = null
     }
 
-    /** Final teardown when the owning activity is finishing: stop reconnects and drop the socket. */
+    /** Final teardown when the owning activity is destroyed: stop reconnects, drop the socket, and release resources. */
     fun shutdown() {
         reconnectPaused = true
         reconnectJob?.cancel()
+        sessionEstablished = false
         // Release the retained native sessions of commits that will never run.
         for (fileName in pendingInkCommits.keys.toList()) {
             pendingInkCommits.remove(fileName)?.let { runCatching { it.exportSvgzBase64Provider(false) } }
@@ -188,14 +207,17 @@ class EmacsSyncClient(
         connectGeneration.incrementAndGet()
         webSocket?.cancel()
         webSocket = null
+        failPendingRpcs("Disconnected: client shutdown")
+        runCatching { store?.close() }
+        runCatching { httpClient.connectionPool.evictAll() }
+        runCatching { httpClient.dispatcher.executorService.shutdown() }
     }
 
     fun onAppResumed() {
+        val wasPaused = reconnectPaused
         reconnectPaused = false
-        if (!isConnected() && _connectionState.value != ConnectionState.CONNECTING) {
-            if (lastConnectArgs != null) {
-                scheduleReconnect(immediate = true)
-            }
+        if (!wasPaused && !isConnectedOrConnecting() && lastConnectArgs != null) {
+            scheduleReconnect(immediate = true)
         }
     }
 
@@ -271,10 +293,6 @@ class EmacsSyncClient(
         _zoomedInkBlockTarget.value = null
     }
 
-    init {
-        loadCachedStateFromDisk()
-    }
-
     /**
      * One-tap zero-config connection over `adb reverse tcp:9876 tcp:9876`.
      */
@@ -299,6 +317,15 @@ class EmacsSyncClient(
         connect(url = trimmed, isAdb = false, token = token)
     }
 
+    private fun failPendingRpcs(reason: String) {
+        pendingCallbacks.clear()
+        pendingMethods.clear()
+        val errorCbs = pendingErrorCallbacks.keys.toList().mapNotNull { pendingErrorCallbacks.remove(it) }
+        for (cb in errorCbs) {
+            runCatching { cb(reason) }
+        }
+    }
+
     private fun connect(url: String, isAdb: Boolean, token: String? = null) {
         val request = try {
             Request.Builder().url(url).build()
@@ -310,12 +337,17 @@ class EmacsSyncClient(
         lastConnectArgs = Triple(url, isAdb, token)
         reconnectJob?.cancel()
         val gen = connectGeneration.incrementAndGet()
+        sessionEstablished = false
         webSocket?.cancel()
+        webSocket = null
         _connectionState.value = ConnectionState.CONNECTING
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+            override fun onOpen(ws: WebSocket, response: Response) {
                 if (gen != connectGeneration.get()) return
+                val current = webSocket
+                if (current != null && current !== ws) return
+                webSocket = ws
                 AppLogger.i("SyncClient", "Connected to Emacs (isAdb=$isAdb)")
                 _lastErrorMessage.value = null
                 _connectionState.value =
@@ -328,7 +360,9 @@ class EmacsSyncClient(
                     if (token != null) put("token", token)
                 }
                 sendRpc("session.hello", params, queueIfOffline = false) { result ->
+                    if (gen != connectGeneration.get()) return@sendRpc
                     reconnectAttempt = 0
+                    sessionEstablished = true
                     // Replay queued offline mutations only once the session is established.
                     flushOfflineMutationQueue()
                     _serverCapabilities.value =
@@ -346,23 +380,27 @@ class EmacsSyncClient(
                 }
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
+            override fun onMessage(ws: WebSocket, text: String) {
                 if (gen != connectGeneration.get()) return
+                val current = webSocket
+                if (current != null && current !== ws) return
                 runCatching { handleIncomingMessage(text) }
                     .onFailure { AppLogger.e("SyncClient", "Failed to handle message", it) }
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (gen != connectGeneration.get()) return
-                pendingCallbacks.clear()
-                pendingErrorCallbacks.clear()
-                pendingMethods.clear()
+                val current = webSocket
+                if (current != null && current !== ws) return
+                sessionEstablished = false
+                if (webSocket === ws) webSocket = null
                 val errorDetail = when {
                     t is java.net.ConnectException -> "Connection refused. Is Emacs running (M-x org-writenotes-start-server)?"
                     t is java.net.SocketTimeoutException -> "Connection timed out. Check network or Tailscale status."
                     response?.code == 401 || response?.code == 403 -> "Authentication rejected. Check session token."
                     else -> t.localizedMessage ?: "Failed to connect to Emacs."
                 }
+                failPendingRpcs("Disconnected: $errorDetail")
                 AppLogger.e("SyncClient", "Connection failure: $errorDetail", t)
                 _lastErrorMessage.value = errorDetail
                 _connectionState.value = if (_activeSnapshot.value != null) {
@@ -373,11 +411,13 @@ class EmacsSyncClient(
                 scheduleReconnect()
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (gen != connectGeneration.get()) return
-                pendingCallbacks.clear()
-                pendingErrorCallbacks.clear()
-                pendingMethods.clear()
+                val current = webSocket
+                if (current != null && current !== ws) return
+                sessionEstablished = false
+                if (webSocket === ws) webSocket = null
+                failPendingRpcs("Disconnected: ${reason.ifEmpty { "connection closed ($code)" }}")
                 _connectionState.value = if (_activeSnapshot.value != null) {
                     ConnectionState.OFFLINE_CACHED
                 } else {
@@ -794,6 +834,7 @@ class EmacsSyncClient(
         width: Int = 1200,
         height: Int = 600
     ) {
+        var offlineFileName: String? = null
         if (!isConnected()) {
             // Tier 1.3 Offline Sketch Creation: generate local .svgz and optimistic InkCanvasBlock
             val current = _activeSnapshot.value
@@ -804,6 +845,7 @@ class EmacsSyncClient(
                     .ifEmpty { "sketch" }
                 val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                 val localFileName = "$slug-$ts.svgz"
+                offlineFileName = localFileName
                 val blankB64 = buildBlankSvgzBase64(width, height)
                 val newBlock = OrgBlock.InkCanvasBlock(
                     blockId = "ink-offline-$ts",
@@ -827,6 +869,7 @@ class EmacsSyncClient(
             if (afterLine != null) put("afterLine", afterLine)
             put("width", width)
             put("height", height)
+            if (offlineFileName != null) put("fileName", offlineFileName)
         }
         sendRpc("node.insertInkBlock", params, queueIfOffline = true) { result ->
             updateActiveSnapshot(result)
@@ -855,10 +898,14 @@ class EmacsSyncClient(
         pendingInkCommits.remove(fileName)?.let { abandoned ->
             runCatching { abandoned.exportSvgzBase64Provider(false) }
         }
+        inFlightRecoverySeq.remove(fileName)
+        clearRecovery(fileName)
 
         // Cancel and purge any pending offline ink commits for this file
-        offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == fileName }
-        _pendingOfflineCount.value = offlineMutationQueue.size
+        synchronized(queueLock) {
+            offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == fileName }
+            _pendingOfflineCount.value = offlineMutationQueue.size
+        }
         persistOfflineQueueToDisk()
 
         val params = JSONObject().apply {
@@ -1054,8 +1101,6 @@ class EmacsSyncClient(
     }
 
     // --- A3 / A7: etag tracking & conflict surfacing -------------------------
-    private val knownEtags = ConcurrentHashMap<String, String>()
-
     private val _conflictedFiles = MutableStateFlow<Set<String>>(emptySet())
     /** Files whose last commit conflicted; Emacs saved our copy as `*.conflict-*.svgz`. */
     val conflictedFiles: StateFlow<Set<String>> = _conflictedFiles
@@ -1087,12 +1132,29 @@ class EmacsSyncClient(
         params.optString("nodeId").takeIf { it.isNotEmpty() }?.let { conflictNodeIds[file] = it }
         trackSketchSize(file, params.optString("svgzBase64").length)
         knownEtags[file]?.let { if (!params.has("baseEtag")) params.put("baseEtag", it) }
-        writeRecovery(params)
-        sendRpc("ink.commit", params, queueIfOffline = true) { result -> onInkCommitResult(file, result) }
+        val paramsJson = params.toString()
+        val commitSeq = recoveryCommitSeq.incrementAndGet()
+        inFlightRecoverySeq[file] = commitSeq
+        writeRecovery(file, paramsJson)
+        sendRpc(
+            method = "ink.commit",
+            params = params,
+            queueIfOffline = true,
+            preSerializedParams = paramsJson
+        ) { result ->
+            onInkCommitResult(file, result, commitSeq)
+        }
     }
 
-    private fun onInkCommitResult(file: String, result: JSONObject) {
-        clearRecovery(file)
+    private fun onInkCommitResult(file: String, result: JSONObject, commitSeq: Long? = null) {
+        val shouldClear = if (commitSeq != null) {
+            inFlightRecoverySeq.remove(file, commitSeq)
+        } else {
+            !inFlightRecoverySeq.containsKey(file)
+        }
+        if (shouldClear) {
+            clearRecovery(file)
+        }
         val etag = result.optString("etag", "")
         if (result.optBoolean("conflict", false)) {
             _conflictedFiles.update { it + file }
@@ -1103,9 +1165,8 @@ class EmacsSyncClient(
     }
 
     // --- D2: crash-recovery snapshots (one file per sketch, deleted once Emacs acks the commit) ---
-    // Getter (not an initialiser): read from `init`, which runs before later property initialisers.
+    // Getter (not an initialiser): safe if read during startup.
     private val recoveryDir: File? get() = cacheDir?.let { File(it, "recovery").apply { mkdirs() } }
-    private val recoveryJobs = ConcurrentHashMap<String, Job>()
 
     private fun recoveryFile(fileName: String): File? =
         recoveryDir?.let {
@@ -1113,36 +1174,60 @@ class EmacsSyncClient(
             File(it, "${digest.take(12).joinToString("") { b -> "%02x".format(b) }}.json")
         }
 
-    private fun writeRecovery(params: JSONObject) {
-        val f = recoveryFile(params.optString("fileName")) ?: return
-        runCatching {
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(params.toString())
-            tmp.renameTo(f)
+    private fun writeRecovery(fileName: String, paramsJson: String) {
+        synchronized(recoveryFileLock) {
+            val f = recoveryFile(fileName) ?: return
+            runCatching {
+                val tmp = File(f.parentFile, f.name + ".tmp")
+                tmp.writeText(paramsJson)
+                if (!tmp.renameTo(f)) {
+                    f.writeText(paramsJson)
+                    tmp.delete()
+                }
+            }
         }
     }
 
     private fun clearRecovery(fileName: String) {
         recoveryJobs.remove(fileName)?.cancel()
-        recoveryFile(fileName)?.delete()
+        scope.launch(Dispatchers.IO) {
+            synchronized(recoveryFileLock) {
+                if (inFlightRecoverySeq.containsKey(fileName)) return@synchronized
+                runCatching { recoveryFile(fileName)?.delete() }
+            }
+        }
     }
 
-    /** Re-queues snapshots left behind by a crash; they replay on the next connection. */
+    /** Re-queues snapshots left behind by a crash; persists to SQLite before deleting recovery files. */
     private fun restoreRecoverySnapshots() {
         val dir = recoveryDir ?: return
         val files = dir.listFiles { f -> f.name.endsWith(".json") } ?: return
+        if (files.isEmpty()) return
+        val recoveredFiles = mutableListOf<File>()
+        val corruptFiles = mutableListOf<File>()
         for (f in files) {
-            runCatching {
-                val params = JSONObject(f.readText())
-                offlineMutationQueue.add(queuedMutation("ink.commit", params))
+            val res = runCatching {
+                val text = f.readText()
+                val params = JSONObject(text)
+                val entry = queuedMutation("ink.commit", params, text)
+                synchronized(queueLock) {
+                    offlineMutationQueue.add(entry)
+                }
                 AppLogger.i("SyncClient", "Recovered unsaved sketch ${params.optString("fileName")} after restart")
             }
-            f.delete()
+            if (res.isSuccess) {
+                recoveredFiles.add(f)
+            } else {
+                corruptFiles.add(f)
+            }
         }
-        if (files.isNotEmpty()) {
-            _pendingOfflineCount.value = offlineMutationQueue.size
-            persistOfflineQueueToDisk()
+        if (recoveredFiles.isNotEmpty()) {
+            _pendingOfflineCount.value = synchronized(queueLock) { offlineMutationQueue.size }
+            if (persistOfflineQueueToDiskSync()) {
+                recoveredFiles.forEach { runCatching { it.delete() } }
+            }
         }
+        corruptFiles.forEach { runCatching { it.delete() } }
     }
 
     fun clearConflict(fileName: String) {
@@ -1201,8 +1286,11 @@ class EmacsSyncClient(
         val file = conflict.fileName
         commitDebounceJobs.remove(file)?.cancel()
         pendingInkCommits.remove(file)?.let { abandoned -> runCatching { abandoned.exportSvgzBase64Provider(false) } }
-        offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == file }
-        _pendingOfflineCount.value = offlineMutationQueue.size
+        inFlightRecoverySeq.remove(file)
+        synchronized(queueLock) {
+            offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == file }
+            _pendingOfflineCount.value = offlineMutationQueue.size
+        }
         persistOfflineQueueToDisk()
         clearRecovery(file)
 
@@ -1245,50 +1333,63 @@ class EmacsSyncClient(
         return st == ConnectionState.CONNECTED_ADB || st == ConnectionState.CONNECTED_NETWORK
     }
 
-    private fun enqueueOfflineMutation(method: String, params: JSONObject) {
-        val entry = queuedMutation(method, params)
-        when (method) {
-            "ink.commit" -> {
-                if (entry.fileName.isNotEmpty()) {
-                    offlineMutationQueue.removeAll {
-                        it.method == "ink.commit" && it.nodeId == entry.nodeId && it.fileName == entry.fileName
-                    }
-                }
-            }
-            "node.updateHeader" -> {
-                if (entry.nodeId.isNotEmpty()) {
-                    var mergedParams: JSONObject? = null
-                    offlineMutationQueue.removeAll { item ->
-                        if (item.method != "node.updateHeader" || item.nodeId != entry.nodeId) {
-                            return@removeAll false
+    private fun isConnectedOrConnecting(): Boolean {
+        val st = _connectionState.value
+        return st == ConnectionState.CONNECTED_ADB ||
+            st == ConnectionState.CONNECTED_NETWORK ||
+            st == ConnectionState.CONNECTING
+    }
+
+    private fun enqueueOfflineMutation(
+        method: String,
+        params: JSONObject,
+        preSerializedParams: String? = null
+    ) {
+        val entry = queuedMutation(method, params, preSerializedParams ?: params.toString())
+        synchronized(queueLock) {
+            when (method) {
+                "ink.commit" -> {
+                    if (entry.fileName.isNotEmpty()) {
+                        offlineMutationQueue.removeAll {
+                            it.method == "ink.commit" && it.nodeId == entry.nodeId && it.fileName == entry.fileName
                         }
-                        val p = runCatching { JSONObject(item.paramsJson) }.getOrNull() ?: return@removeAll false
-                        val keys = params.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            p.put(k, params.opt(k))
+                    }
+                }
+                "node.updateHeader" -> {
+                    if (entry.nodeId.isNotEmpty()) {
+                        var mergedParams: JSONObject? = null
+                        offlineMutationQueue.removeAll { item ->
+                            if (item.method != "node.updateHeader" || item.nodeId != entry.nodeId) {
+                                return@removeAll false
+                            }
+                            val p = runCatching { JSONObject(item.paramsJson) }.getOrNull() ?: return@removeAll false
+                            val keys = params.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                p.put(k, params.opt(k))
+                            }
+                            mergedParams = p
+                            true
                         }
-                        mergedParams = p
-                        true
+                        mergedParams?.let { merged ->
+                            offlineMutationQueue.add(queuedMutation(method, merged))
+                            _pendingOfflineCount.value = offlineMutationQueue.size
+                            persistOfflineQueueToDisk()
+                            return
+                        }
                     }
-                    mergedParams?.let { merged ->
-                        offlineMutationQueue.add(queuedMutation(method, merged))
-                        _pendingOfflineCount.value = offlineMutationQueue.size
-                        persistOfflineQueueToDisk()
-                        return
+                }
+                "node.setProperty" -> {
+                    if (entry.nodeId.isNotEmpty() && entry.key.isNotEmpty()) {
+                        offlineMutationQueue.removeAll {
+                            it.method == "node.setProperty" && it.nodeId == entry.nodeId && it.key == entry.key
+                        }
                     }
                 }
             }
-            "node.setProperty" -> {
-                if (entry.nodeId.isNotEmpty() && entry.key.isNotEmpty()) {
-                    offlineMutationQueue.removeAll {
-                        it.method == "node.setProperty" && it.nodeId == entry.nodeId && it.key == entry.key
-                    }
-                }
-            }
+            offlineMutationQueue.add(entry)
+            _pendingOfflineCount.value = offlineMutationQueue.size
         }
-        offlineMutationQueue.add(entry)
-        _pendingOfflineCount.value = offlineMutationQueue.size
         persistOfflineQueueToDisk()
     }
 
@@ -1297,13 +1398,14 @@ class EmacsSyncClient(
         method: String,
         params: JSONObject,
         queueIfOffline: Boolean = false,
+        preSerializedParams: String? = null,
         onError: ((String) -> Unit)? = null,
         onResult: ((JSONObject) -> Unit)? = null
     ): Boolean {
         val ws = webSocket
         if (ws == null || !isConnected()) {
             if (queueIfOffline) {
-                enqueueOfflineMutation(method, params)
+                enqueueOfflineMutation(method, params, preSerializedParams)
             }
             return false
         }
@@ -1316,37 +1418,55 @@ class EmacsSyncClient(
         if (onError != null) {
             pendingErrorCallbacks[id] = onError
         }
-        val envelope = JSONObject().apply {
-            put("jsonrpc", "2.0")
-            put("id", id)
-            put("method", method)
-            put("params", params)
+        val payload = if (preSerializedParams != null) {
+            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${JSONObject.quote(method)},\"params\":$preSerializedParams}"
+        } else {
+            JSONObject().apply {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                put("method", method)
+                put("params", params)
+            }.toString()
         }
-        val sent = ws.send(envelope.toString())
+        val sent = ws.send(payload)
         if (!sent) {
             pendingCallbacks.remove(id)
             pendingErrorCallbacks.remove(id)
             pendingMethods.remove(id)
-            if (queueIfOffline) enqueueOfflineMutation(method, params)
+            if (queueIfOffline) enqueueOfflineMutation(method, params, preSerializedParams)
         }
         return sent
     }
 
     /** Replays queued edits in order; stops (keeping the rest queued) as soon as a send fails. */
     private fun flushOfflineMutationQueue() {
-        while (true) {
-            val item = offlineMutationQueue.peek() ?: break
-            val params = runCatching { JSONObject(item.paramsJson) }.getOrNull()
-            val sent = when {
-                params == null -> true // corrupt entry: drop it rather than block the queue
-                item.method == "ink.commit" ->
-                    sendRpc(item.method, params, queueIfOffline = false) { onInkCommitResult(item.fileName, it) }
-                else -> sendRpc(item.method, params, queueIfOffline = false)
+        synchronized(flushLock) {
+            while (true) {
+                val item = synchronized(queueLock) { offlineMutationQueue.peek() } ?: break
+                val params = runCatching { JSONObject(item.paramsJson) }.getOrNull()
+                val sent = when {
+                    params == null -> true // corrupt entry: drop it rather than block the queue
+                    item.method == "ink.commit" ->
+                        sendRpc(
+                            method = item.method,
+                            params = params,
+                            queueIfOffline = false,
+                            preSerializedParams = item.paramsJson
+                        ) { onInkCommitResult(item.fileName, it) }
+                    else -> sendRpc(
+                        method = item.method,
+                        params = params,
+                        queueIfOffline = false,
+                        preSerializedParams = item.paramsJson
+                    )
+                }
+                if (!sent) break
+                synchronized(queueLock) {
+                    offlineMutationQueue.remove(item)
+                }
             }
-            if (!sent) break
-            offlineMutationQueue.remove(item)
+            _pendingOfflineCount.value = synchronized(queueLock) { offlineMutationQueue.size }
         }
-        _pendingOfflineCount.value = offlineMutationQueue.size
         persistOfflineQueueToDisk()
     }
 
@@ -1405,14 +1525,17 @@ class EmacsSyncClient(
             pendingInkCommits.computeIfPresent(file) { _, p -> if (p.nodeId == oldId) p.copy(nodeId = newId) else p }
             conflictNodeIds.computeIfPresent(file) { _, id -> if (id == oldId) newId else id }
         }
-        val rebound = offlineMutationQueue.map { item ->
-            if (item.nodeId == oldId && item.fileName in moved) {
-                val params = runCatching { JSONObject(item.paramsJson).put("nodeId", newId) }.getOrNull()
-                if (params != null) queuedMutation(item.method, params) else item
-            } else item
+        synchronized(queueLock) {
+            val rebound = offlineMutationQueue.map { item ->
+                if (item.nodeId == oldId && item.fileName in moved) {
+                    val params = runCatching { JSONObject(item.paramsJson).put("nodeId", newId) }.getOrNull()
+                    if (params != null) queuedMutation(item.method, params) else item
+                } else item
+            }
+            offlineMutationQueue.clear()
+            offlineMutationQueue.addAll(rebound)
+            _pendingOfflineCount.value = offlineMutationQueue.size
         }
-        offlineMutationQueue.clear()
-        offlineMutationQueue.addAll(rebound)
         persistOfflineQueueToDisk()
     }
 
@@ -1433,22 +1556,38 @@ class EmacsSyncClient(
         })
     }
 
-    private val latestSnapshotToSave = java.util.concurrent.atomic.AtomicReference<Pair<String, JSONObject>?>(null)
-
-    /** Coalesces bursts (echoed edits) so only the newest snapshot is serialised and written. */
+    /** Coalesces bursts (echoed edits) and serializes writes so stale snapshots never overwrite newer ones. */
     private fun saveCachedSnapshotToDisk(nodeId: String, obj: JSONObject) {
         val db = store ?: return
-        if (latestSnapshotToSave.getAndSet(nodeId to obj) != null) return // a writer is already queued
+        latestSnapshotToSave.set(nodeId to obj)
+        if (!snapshotSaveRunning.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
-            val (id, latest) = latestSnapshotToSave.getAndSet(null) ?: return@launch
-            runCatching {
-                val text = latest.toString()
-                if (id.isNotEmpty()) {
-                    db.putKv(OfflineStore.snapshotKey(id), text)
-                    db.putKv(OfflineStore.KEY_ACTIVE_NODE, id)
-                } else {
-                    db.putKv(OfflineStore.KEY_ACTIVE_SNAPSHOT, text)
+            var ownsLock = true
+            try {
+                while (true) {
+                    val next = latestSnapshotToSave.getAndSet(null)
+                    if (next == null) {
+                        ownsLock = false
+                        snapshotSaveRunning.set(false)
+                        if (latestSnapshotToSave.get() != null && snapshotSaveRunning.compareAndSet(false, true)) {
+                            ownsLock = true
+                            continue
+                        }
+                        break
+                    }
+                    val (id, latest) = next
+                    runCatching {
+                        val text = latest.toString()
+                        if (id.isNotEmpty()) {
+                            db.putKv(OfflineStore.snapshotKey(id), text)
+                            db.putKv(OfflineStore.KEY_ACTIVE_NODE, id)
+                        } else {
+                            db.putKv(OfflineStore.KEY_ACTIVE_SNAPSHOT, text)
+                        }
+                    }
                 }
+            } finally {
+                if (ownsLock) snapshotSaveRunning.set(false)
             }
         }
     }
@@ -1484,67 +1623,120 @@ class EmacsSyncClient(
         }
     }
 
-    private val queueSeq = AtomicLong(0)
-    private val queuePersistLock = Any()
-    private var queueWrittenSeq = 0L
-
     /** Writes are serialized and stale snapshots skipped, so an older queue can never overwrite a newer one. */
     private fun persistOfflineQueueToDisk() {
         val db = store ?: return
         val seq = queueSeq.incrementAndGet()
-        val snapshotQueue = offlineMutationQueue.map { it.method to it.paramsJson }
+        val snapshotQueue = synchronized(queueLock) {
+            offlineMutationQueue.map { it.method to it.paramsJson }
+        }
         scope.launch(Dispatchers.IO) {
             synchronized(queuePersistLock) {
                 if (seq > queueWrittenSeq) {
-                    queueWrittenSeq = seq
-                    runCatching { db.replaceQueue(snapshotQueue) }
+                    val res = runCatching { db.replaceQueue(snapshotQueue) }
+                    if (res.isSuccess) queueWrittenSeq = seq
                 }
             }
         }
     }
 
+    /** Synchronous variant used before deleting crash-recovery files so data is durably persisted first. */
+    private fun persistOfflineQueueToDiskSync(): Boolean {
+        val db = store ?: return true
+        val seq = queueSeq.incrementAndGet()
+        val snapshotQueue = synchronized(queueLock) {
+            offlineMutationQueue.map { it.method to it.paramsJson }
+        }
+        return synchronized(queuePersistLock) {
+            if (seq > queueWrittenSeq) {
+                val res = runCatching { db.replaceQueue(snapshotQueue) }
+                if (res.isSuccess) {
+                    queueWrittenSeq = seq
+                    true
+                } else {
+                    AppLogger.e("SyncClient", "Failed to persist offline queue", res.exceptionOrNull())
+                    false
+                }
+            } else {
+                true
+            }
+        }
+    }
+
     private fun loadCachedStateFromDisk() {
-        val db = store ?: return
+        val db = store ?: run {
+            cacheLoaded.complete(Unit)
+            return
+        }
         scope.launch(Dispatchers.IO) {
-            cacheDir?.let { db.migrateLegacyJson(it) }
-            runCatching {
-                val activeJson = db.getKv(OfflineStore.KEY_ACTIVE_NODE)?.let { db.getKv(OfflineStore.snapshotKey(it)) }
-                    ?: db.getKv(OfflineStore.KEY_ACTIVE_SNAPSHOT)
-                activeJson?.let { _activeSnapshot.value = parseSnapshot(JSONObject(it)) }
-                db.getKv(OfflineStore.KEY_SUMMARIES)?.let { text ->
-                    val arr = JSONArray(text)
-                    val list = mutableListOf<OrgNodeSummary>()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
-                        val nid = obj.optString("nodeId", "")
-                        if (nid.isNotEmpty()) {
-                            list.add(
-                                OrgNodeSummary(
-                                    nodeId = nid,
-                                    filePath = obj.optString("filePath", ""),
-                                    level = obj.optInt("level", 1),
-                                    todoKeyword = obj.optString("todoKeyword").takeIf { it.isNotEmpty() && it != "null" },
-                                    priority = obj.optString("priority").takeIf { it.isNotEmpty() && it != "null" },
-                                    title = obj.optString("title", "Untitled"),
-                                    tags = obj.optJSONArray("tags")?.toStringList() ?: emptyList(),
-                                    scheduled = obj.optString("scheduled").takeIf { it.isNotEmpty() && it != "null" },
-                                    deadline = obj.optString("deadline").takeIf { it.isNotEmpty() && it != "null" },
-                                    sketchCount = obj.optInt("sketchCount", 0)
+            try {
+                runCatching { cacheDir?.let { db.migrateLegacyJson(it) } }
+                runCatching { db.pruneOrphanBlobs() }
+
+                runCatching {
+                    val activeJson = db.getKv(OfflineStore.KEY_ACTIVE_NODE)?.let { db.getKv(OfflineStore.snapshotKey(it)) }
+                        ?: db.getKv(OfflineStore.KEY_ACTIVE_SNAPSHOT)
+                    activeJson?.let {
+                        val parsed = parseSnapshot(JSONObject(it))
+                        // Do not overwrite live data that already arrived before disk load finished.
+                        _activeSnapshot.compareAndSet(null, parsed)
+                    }
+                }.onFailure { AppLogger.e("SyncClient", "Failed to load cached snapshot", it) }
+
+                runCatching {
+                    db.getKv(OfflineStore.KEY_SUMMARIES)?.let { text ->
+                        val arr = JSONArray(text)
+                        val list = mutableListOf<OrgNodeSummary>()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            val nid = obj.optString("nodeId", "")
+                            if (nid.isNotEmpty()) {
+                                list.add(
+                                    OrgNodeSummary(
+                                        nodeId = nid,
+                                        filePath = obj.optString("filePath", ""),
+                                        level = obj.optInt("level", 1),
+                                        todoKeyword = obj.optString("todoKeyword").takeIf { it.isNotEmpty() && it != "null" },
+                                        priority = obj.optString("priority").takeIf { it.isNotEmpty() && it != "null" },
+                                        title = obj.optString("title", "Untitled"),
+                                        tags = obj.optJSONArray("tags")?.toStringList() ?: emptyList(),
+                                        scheduled = obj.optString("scheduled").takeIf { it.isNotEmpty() && it != "null" },
+                                        deadline = obj.optString("deadline").takeIf { it.isNotEmpty() && it != "null" },
+                                        sketchCount = obj.optInt("sketchCount", 0)
+                                    )
                                 )
-                            )
+                            }
+                        }
+                        val loaded = list.distinctBy { it.nodeId }.take(50)
+                        if (loaded.isNotEmpty() && _nodeSummaries.value.isEmpty()) {
+                            _nodeSummaries.compareAndSet(emptyList(), loaded)
                         }
                     }
-                    _nodeSummaries.value = list.distinctBy { it.nodeId }.take(50)
-                }
-                db.loadQueue().forEach { (method, params) ->
-                    offlineMutationQueue.add(
+                }.onFailure { AppLogger.e("SyncClient", "Failed to load cached summaries", it) }
+
+                runCatching {
+                    val queued = db.loadQueue().map { (method, params) ->
                         runCatching { queuedMutation(method, JSONObject(params), params) }
                             .getOrElse { QueuedMutation(method, params) }
-                    )
-                }
-                _pendingOfflineCount.value = offlineMutationQueue.size
+                    }
+                    if (queued.isNotEmpty()) {
+                        synchronized(queueLock) {
+                            offlineMutationQueue.addAll(queued)
+                            _pendingOfflineCount.value = offlineMutationQueue.size
+                        }
+                    }
+                }.onFailure { AppLogger.e("SyncClient", "Failed to load offline mutation queue", it) }
+
+                runCatching {
+                    restoreRecoverySnapshots()
+                }.onFailure { AppLogger.e("SyncClient", "Failed to restore recovery snapshots", it) }
+            } finally {
+                cacheLoaded.complete(Unit)
             }
-            restoreRecoverySnapshots()
+
+            if (isConnected() && sessionEstablished && synchronized(queueLock) { offlineMutationQueue.isNotEmpty() }) {
+                flushOfflineMutationQueue()
+            }
         }
     }
 
@@ -1774,4 +1966,8 @@ class EmacsSyncClient(
 
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).map { optString(it) }
+
+    init {
+        loadCachedStateFromDisk()
+    }
 }

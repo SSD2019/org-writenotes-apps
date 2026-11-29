@@ -68,6 +68,12 @@ object HandwritingOcrEngine {
         }
     }
 
+    private val textPattern = Regex("<text[^>]*>(.*?)</text>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).toPattern()
+    private val tagRegex = Regex("<[^>]+>")
+    private val rulingRegex = Regex("<g\\b[^>]*class=[\"'][^\"']*\\b(?:ruleline|write-std-ruling|customruling)\\b[^\"']*[\"'][^>]*>.*?</g>", RegexOption.DOT_MATCHES_ALL)
+    private val pathPattern = Regex("<path\\b[^>]*\\bd=[\"']([^\"']+)[\"'][^>]*>", RegexOption.IGNORE_CASE).toPattern()
+    private val numPattern = Regex("([+-]?(?:\\d+\\.\\d*|\\d*\\.\\d+|\\d+))|[MmLlCcQqZzHhVv]").toPattern()
+
     /**
      * Recognizes text from an SVG document or selection `<svg>` / `<g>` fragment.
      */
@@ -77,10 +83,8 @@ object HandwritingOcrEngine {
         val lines = mutableListOf<String>()
 
         // 1. Extract any explicit SVG <text> nodes
-        val textRegex = Regex("<text[^>]*>(.*?)</text>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         // One Matcher per scan: Regex.findAll re-creates (and re-copies the whole input) per match.
-        val textMatcher = textRegex.toPattern().matcher(svgXml)
-        val tagRegex = Regex("<[^>]+>")
+        val textMatcher = textPattern.matcher(svgXml)
         while (textMatcher.find()) {
             val clean = textMatcher.group(1).orEmpty().replace(tagRegex, "").trim()
             if (clean.isNotEmpty()) {
@@ -93,7 +97,6 @@ object HandwritingOcrEngine {
             val idx = svgXml.indexOf("write-content")
             if (idx >= 0) svgXml.substring(idx) else svgXml
         }
-        val rulingRegex = Regex("<g\\b[^>]*class=[\"'][^\"']*\\b(?:ruleline|write-std-ruling|customruling)\\b[^\"']*[\"'][^>]*>.*?</g>", RegexOption.DOT_MATCHES_ALL)
         val cleanContent = rulingRegex.replace(contentXml, "")
         val strokes = parseStrokesFromSvg(cleanContent)
         if (strokes.isNotEmpty()) {
@@ -108,10 +111,8 @@ object HandwritingOcrEngine {
 
     internal fun parseStrokesFromSvg(svgXml: String): List<StrokePoly> {
         val result = mutableListOf<StrokePoly>()
-        val pathRegex = Regex("<path\\b[^>]*\\bd=[\"']([^\"']+)[\"'][^>]*>", RegexOption.IGNORE_CASE)
-        val numRegex = Regex("([+-]?(?:\\d+\\.\\d*|\\d*\\.\\d+|\\d+))|[MmLlCcQqZzHhVv]")
 
-        val pathMatcher = pathRegex.toPattern().matcher(svgXml)
+        val pathMatcher = pathPattern.matcher(svgXml)
         while (pathMatcher.find()) {
             val fullTag = pathMatcher.group()
             if (fullTag.contains("pagerect") || fullTag.contains("pagebg") || fullTag.contains("leftmargin") ||
@@ -124,7 +125,7 @@ object HandwritingOcrEngine {
             var curY = 0f
             var cmd = 'M'
             val tokens = ArrayList<String>()
-            val numMatcher = numRegex.toPattern().matcher(dAttr)
+            val numMatcher = numPattern.matcher(dAttr)
             while (numMatcher.find()) tokens.add(numMatcher.group())
             var i = 0
             while (i < tokens.size) {

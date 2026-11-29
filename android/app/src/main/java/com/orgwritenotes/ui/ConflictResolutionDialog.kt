@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,7 +55,12 @@ private class LoadedConflict(
     val tablet: SketchPreview,
     val mergedBase64: String?,
     val mergeAdds: Int
-)
+) {
+    fun recycleBitmaps() {
+        emacs.bitmap?.let { if (!it.isRecycled) it.recycle() }
+        tablet.bitmap?.let { if (!it.isRecycled) it.recycle() }
+    }
+}
 
 private enum class CompareMode(val label: String) { SIDE_BY_SIDE("Side by side"), OVERLAY("Overlay"), FLIP("Flip") }
 
@@ -69,14 +75,17 @@ private fun renderPreview(base64: String, maxWidth: Int): SketchPreview {
         val info = IntArray(10)
         WriteNativeBridge.nativeGetPageInfo(handle, info)
         val w = info[0].coerceAtLeast(1)
-        // Cap the full-size render (~24 MP); very tall sketches preview their top part.
-        val h = info[1].coerceIn(1, 24_000_000 / w)
-        val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        WriteNativeBridge.nativeRenderToBitmap(handle, full)
-        val outW = minOf(maxWidth, w)
-        val scaled = if (outW == w) full else Bitmap.createScaledBitmap(full, outW, (h.toLong() * outW / w).toInt().coerceAtLeast(1), true)
-        if (scaled !== full) full.recycle()
-        return SketchPreview(scaled, info[7])
+        val h = info[1].coerceAtLeast(1)
+        val outW = minOf(maxWidth, w).coerceAtLeast(1)
+        // Cap preview height (~8 MP max) so tall sketches never OOM on 32-bit/low-RAM tablets.
+        val outH = (h.toLong() * outW / w).toInt().coerceIn(1, (8_000_000 / outW).coerceAtLeast(1))
+        val preview = try {
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        } catch (_: OutOfMemoryError) {
+            return SketchPreview(null, info[7])
+        }
+        WriteNativeBridge.nativeRenderToBitmap(handle, preview)
+        return SketchPreview(preview, info[7])
     } finally {
         WriteNativeBridge.nativeDestroySession(handle)
     }
@@ -106,7 +115,15 @@ internal fun ConflictResolutionDialog(
     // Last conflict resolved: close.
     LaunchedEffect(files.isEmpty()) { if (files.isEmpty()) onDismiss() }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            loaded?.recycleBitmaps()
+            loaded = null
+        }
+    }
+
     LaunchedEffect(current, reloadKey) {
+        loaded?.recycleBitmaps()
         loaded = null
         error = null
         val file = current ?: return@LaunchedEffect
@@ -124,7 +141,7 @@ internal fun ConflictResolutionDialog(
             error = err ?: "Could not load conflict"
             return@LaunchedEffect
         }
-        loaded = withContext(Dispatchers.Default) {
+        val nextLoaded = withContext(Dispatchers.Default) {
             val emacsPreview = renderPreview(c.emacsSvgzBase64, 1100)
             val tabletPreview = renderPreview(c.tabletSvgzBase64, 1100)
             val emacsBytes = runCatching { Base64.decode(c.emacsSvgzBase64, Base64.DEFAULT) }.getOrNull()
@@ -144,6 +161,8 @@ internal fun ConflictResolutionDialog(
                 mergeAdds = mergeResult?.addedStrokes ?: 0
             )
         }
+        loaded?.recycleBitmaps()
+        loaded = nextLoaded
     }
 
     fun resolve(choice: String) {

@@ -49,7 +49,14 @@ public:
 
     // Renders the page into dstPixels. (originX, originY) is the page coordinate shown at the bitmap's
     // top-left corner, which lets callers render only a tile of a very large page (D4).
-    bool renderToPixels(uint8_t* dstPixels, int bmpWidth, int bmpHeight, float originX = 0.0f, float originY = 0.0f);
+    bool renderToPixels(
+        uint8_t* dstPixels,
+        int bmpWidth,
+        int bmpHeight,
+        float originX = 0.0f,
+        float originY = 0.0f,
+        int dstStrideBytes = 0
+    );
     bool renderDirtyRectToPixels(
         uint8_t* dstPixels,
         int bmpWidth,
@@ -57,7 +64,8 @@ public:
         float left,
         float top,
         float right,
-        float bottom
+        float bottom,
+        int dstStrideBytes = 0
     );
 
     void setPen(
@@ -73,7 +81,12 @@ public:
     void moveStroke(float x, float y, float pressure, float tiltX, float tiltY, double timestampMs);
     void moveStrokeBatch(const float* pointsData6, int pointCount);
     int snapActiveStrokeToShape(float* outSnappedPoints, int maxFloats, int* outNumPoints);
-    std::string endStroke(bool* outHeightExpanded, int* outNewHeight, float* outDirtyBounds4 = nullptr);
+    std::string endStroke(
+        bool* outHeightExpanded,
+        int* outNewHeight,
+        float* outDirtyBounds4 = nullptr,
+        bool serializeXml = true
+    );
 
     // Erasers: Stroke Eraser, Ruled Line Eraser, and Free (Segment/Image) Eraser
     bool eraseAt(float x, float y, float radius, float* outDirtyBounds4 = nullptr);
@@ -173,6 +186,20 @@ public:
         bool asBackground,
         float* outBounds4
     );
+
+    struct PageInfoSnapshot {
+        int width;
+        int height;
+        int xRuling;
+        int yRuling;
+        int marginLeft;
+        int paperColorArgb;
+        int ruleColorArgb;
+        int strokeCount;
+        int rulingStyle;
+        bool hasCustomTemplateNodes;
+    };
+    PageInfoSnapshot getPageInfoSnapshot() const;
 
     int paperColorArgb() const;
     int ruleColorArgb() const;

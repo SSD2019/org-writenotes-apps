@@ -16,8 +16,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -169,49 +171,55 @@ private fun TextPane(blocks: List<OrgBlock>) {
 @Composable
 private fun SketchPane(nodeId: String, block: OrgBlock.InkCanvasBlock, syncClient: EmacsSyncClient) {
     val isEInk = OnyxEInkBridge.isEInkDevice
-    var ref by remember(block.fileName) { mutableStateOf<WriteCanvasBlockView?>(null) }
-    var lastLoadedSvgzBase64 by remember(block.fileName) { mutableStateOf(block.svgzBase64) }
+    var ref by remember(block.blockId, block.fileName) { mutableStateOf<WriteCanvasBlockView?>(null) }
+    var lastLoadedSvgzBase64 by remember(block.blockId, block.fileName) { mutableStateOf(block.svgzBase64) }
     val emacsTheme by syncClient.emacsTheme.collectAsState()
     val effectiveDark = if (isEInk) false else emacsTheme.isDark
     val bgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkBgArgb() }
     val fgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkFgArgb() }
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { ctx ->
-            WriteCanvasBlockView(
-                context = ctx,
-                initialWidth = block.width,
-                initialHeight = block.height,
-                xRuling = block.xRuling,
-                yRuling = block.yRuling,
-                isZoomedMode = true,
-                onStrokeCommitted = { pathXml, w, h, export ->
-                    syncClient.streamStrokeAndScheduleCommit(nodeId, block.fileName, pathXml, w, h, export)
-                },
-                onHeightExpanded = {},
-                onFlushPendingChanges = { w, h, b64 ->
-                    syncClient.flushPendingInkCommit(nodeId, block.fileName, w, h, b64)
+    val latestNodeId by rememberUpdatedState(nodeId)
+    val latestFileName by rememberUpdatedState(block.fileName)
+    val latestSyncClient by rememberUpdatedState(syncClient)
+
+    key(block.blockId, block.fileName) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WriteCanvasBlockView(
+                    context = ctx,
+                    initialWidth = block.width,
+                    initialHeight = block.height,
+                    xRuling = block.xRuling,
+                    yRuling = block.yRuling,
+                    isZoomedMode = true,
+                    onStrokeCommitted = { pathXml, w, h, export ->
+                        latestSyncClient.streamStrokeAndScheduleCommit(latestNodeId, latestFileName, pathXml, w, h, export)
+                    },
+                    onHeightExpanded = {},
+                    onFlushPendingChanges = { w, h, b64 ->
+                        latestSyncClient.flushPendingInkCommit(latestNodeId, latestFileName, w, h, b64)
+                    }
+                ).apply {
+                    setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                    loadFromBase64Svgz(block.svgzBase64)
+                    configureTool(
+                        StylusToolMode.PEN,
+                        if (isEInk) 0xFF000000.toInt() else 0xFF1E293B.toInt(),
+                        2.6f
+                    )
+                    ref = this
                 }
-            ).apply {
-                setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                loadFromBase64Svgz(block.svgzBase64)
-                configureTool(
-                    StylusToolMode.PEN,
-                    if (isEInk) 0xFF000000.toInt() else 0xFF1E293B.toInt(),
-                    2.6f
-                )
-                ref = this
-            }
-        },
-        update = { view ->
-            view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-            if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
-                lastLoadedSvgzBase64 = block.svgzBase64
-                if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
-                    view.loadFromBase64Svgz(block.svgzBase64)
+            },
+            update = { view ->
+                view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
+                    lastLoadedSvgzBase64 = block.svgzBase64
+                    if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
+                        view.loadFromBase64Svgz(block.svgzBase64)
+                    }
                 }
             }
-        }
-    )
+        )
+    }
 }
 

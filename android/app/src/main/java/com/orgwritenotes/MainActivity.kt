@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) syncClient.shutdown()
+        if (::syncClient.isInitialized) syncClient.shutdown()
         super.onDestroy()
     }
 

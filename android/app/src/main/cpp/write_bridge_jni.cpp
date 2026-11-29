@@ -467,10 +467,13 @@ void NativeCanvasSession::setRenderTheme(bool isDark, uint32_t darkBgArgb, uint3
 }
 
 bool NativeCanvasSession::renderToPixels(
-    uint8_t* dstPixels, int bmpWidth, int bmpHeight, float originX, float originY
+    uint8_t* dstPixels, int bmpWidth, int bmpHeight, float originX, float originY, int dstStrideBytes
 ) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!dstPixels || bmpWidth <= 0 || bmpHeight <= 0 || !m_page) return false;
+    const size_t rowBytes = static_cast<size_t>(bmpWidth) * 4;
+    const size_t strideBytes = (dstStrideBytes > 0) ? static_cast<size_t>(dstStrideBytes) : rowBytes;
+    if (strideBytes < rowBytes) return false;
     if (!m_swPainter) {
         m_swPainter = std::make_unique<Painter>(
             Painter::PAINT_SW | Painter::NO_TEXT | Painter::ALIGN_SCISSOR
@@ -625,7 +628,14 @@ bool NativeCanvasSession::renderToPixels(
     const bool isTile = originX != 0.0f || originY != 0.0f;
     const float scaleX = isTile ? 1.0f : static_cast<float>(bmpWidth) / static_cast<float>(std::max(1, m_width));
     const float scaleY = isTile ? 1.0f : static_cast<float>(bmpHeight) / static_cast<float>(std::max(1, m_height));
-    Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, dstPixels);
+    const bool needsStaging = (strideBytes != rowBytes);
+    std::vector<uint8_t> staging;
+    uint8_t* renderDst = dstPixels;
+    if (needsStaging) {
+        staging.resize(rowBytes * static_cast<size_t>(bmpHeight));
+        renderDst = staging.data();
+    }
+    Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, renderDst);
     targetImg.fill(m_page->props.color.color);
     m_swPainter->setTarget(&targetImg);
     m_swPainter->beginFrame(1.0f);
@@ -645,6 +655,16 @@ bool NativeCanvasSession::renderToPixels(
     m_swPainter->setTarget(nullptr);
     targetImg.data = nullptr;
 
+    if (needsStaging) {
+        for (int y = 0; y < bmpHeight; ++y) {
+            std::memcpy(
+                dstPixels + static_cast<size_t>(y) * strideBytes,
+                staging.data() + static_cast<size_t>(y) * rowBytes,
+                rowBytes
+            );
+        }
+    }
+
     m_page->props.color = savedPagePropColor;
     for (auto it = savedNodeAttrs.rbegin(); it != savedNodeAttrs.rend(); ++it) {
         it->first->attrs = std::move(it->second);
@@ -660,11 +680,15 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
     float left,
     float top,
     float right,
-    float bottom
+    float bottom,
+    int dstStrideBytes
 ) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!dstPixels || bmpWidth <= 0 || bmpHeight <= 0 || !m_page) return false;
     if (left >= right || top >= bottom) return false;
+    const size_t rowBytes = static_cast<size_t>(bmpWidth) * 4;
+    const size_t strideBytes = (dstStrideBytes > 0) ? static_cast<size_t>(dstStrideBytes) : rowBytes;
+    if (strideBytes < rowBytes) return false;
 
     const float scaleX = static_cast<float>(bmpWidth) / static_cast<float>(std::max(1, m_width));
     const float scaleY = static_cast<float>(bmpHeight) / static_cast<float>(std::max(1, m_height));
@@ -680,7 +704,7 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
 
     // If the dirty area covers most of the bitmap, fall back to a full-frame render
     if (static_cast<int64_t>(dirtyW) * dirtyH > (static_cast<int64_t>(bmpWidth) * bmpHeight * 3) / 4) {
-        return renderToPixels(dstPixels, bmpWidth, bmpHeight);
+        return renderToPixels(dstPixels, bmpWidth, bmpHeight, 0.0f, 0.0f, dstStrideBytes);
     }
 
     if (!m_swPainter) {
@@ -688,6 +712,13 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
             Painter::PAINT_SW | Painter::NO_TEXT | Painter::ALIGN_SCISSOR
         );
     }
+
+    const Rect clipRect = Rect::ltrb(
+        static_cast<Dim>(x0) / scaleX,
+        static_cast<Dim>(y0) / scaleY,
+        static_cast<Dim>(x1) / scaleX,
+        static_cast<Dim>(y1) / scaleY
+    );
 
     const Color savedPagePropColor = m_page->props.color;
     const bool pageIsLight =
@@ -720,6 +751,8 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
                         saveAttrs(rChild);
                         setSvgFillColor(rChild, darkBg);
                     } else if (!rChild->hasClass("leftmargin") && rChild->type() == SvgNode::PATH) {
+                        const Rect rBounds = rChild->bounds();
+                        if (rBounds.isValid() && !rBounds.intersects(clipRect)) continue;
                         Color rc = rChild->getColorAttr("stroke", Color::NONE);
                         if (rc != Color::NONE && rc != Color::INVALID_COLOR && !(rc.red() > 180 && rc.green() < 80)) {
                             saveAttrs(rChild);
@@ -740,6 +773,12 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
         };
         auto adaptContentTree = [&](auto& self, SvgNode* node) -> void {
             if (!node) return;
+            if (node != m_page->contentNode) {
+                const Rect nodeBounds = node->bounds();
+                if (nodeBounds.isValid() && !nodeBounds.intersects(clipRect)) {
+                    return;
+                }
+            }
             if (auto* container = node->asContainerNode()) {
                 for (SvgNode* child : container->children()) {
                     self(self, child);
@@ -769,25 +808,30 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
         if (m_page->contentNode) {
             adaptContentTree(adaptContentTree, m_page->contentNode);
         }
-    } else if (!pageIsLight) {
+    } else {
         const Color lightBg = Color::fromArgb(0xFFFFFDF8).opaque();
         const Color lightFg = Color::fromArgb(0xFF1E293B).opaque();
         const Color lightRule = Color::fromArgb(0x334A90E2);
-        m_page->props.color = lightBg;
-        if (m_page->ruleNode) {
-            Color ruleGroupStroke = m_page->ruleNode->getColorAttr("stroke", Color::NONE);
-            if (ruleGroupStroke != Color::NONE && ruleGroupStroke != Color::INVALID_COLOR) {
-                saveAttrs(m_page->ruleNode);
-                setSvgStrokeColor(m_page->ruleNode, lightRule);
-            }
-            for (SvgNode* rChild : m_page->ruleNode->children()) {
-                if (!rChild) continue;
-                if (rChild->hasClass("pagerect") || rChild->hasClass("pagebg")) {
-                    saveAttrs(rChild);
-                    setSvgFillColor(rChild, lightBg);
+
+        if (!pageIsLight) {
+            m_page->props.color = lightBg;
+            if (m_page->ruleNode) {
+                Color ruleGroupStroke = m_page->ruleNode->getColorAttr("stroke", Color::NONE);
+                if (ruleGroupStroke != Color::NONE && ruleGroupStroke != Color::INVALID_COLOR) {
+                    saveAttrs(m_page->ruleNode);
+                    setSvgStrokeColor(m_page->ruleNode, lightRule);
+                }
+                for (SvgNode* rChild : m_page->ruleNode->children()) {
+                    if (!rChild) continue;
+                    if (rChild->hasClass("pagerect") || rChild->hasClass("pagebg")) {
+                        saveAttrs(rChild);
+                        setSvgFillColor(rChild, lightBg);
+                    }
                 }
             }
         }
+
+        // Adapt near-white strokes drawn in dark mode so they remain visible on light paper
         auto isWhiteInk = [](const Color& c, float opacity) -> bool {
             return c != Color::NONE && c != Color::INVALID_COLOR &&
                    c.alpha() > 100 && opacity > 0.4f &&
@@ -795,6 +839,12 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
         };
         auto adaptLightTree = [&](auto& self, SvgNode* node) -> void {
             if (!node) return;
+            if (node != m_page->contentNode) {
+                const Rect nodeBounds = node->bounds();
+                if (nodeBounds.isValid() && !nodeBounds.intersects(clipRect)) {
+                    return;
+                }
+            }
             if (auto* container = node->asContainerNode()) {
                 for (SvgNode* child : container->children()) {
                     self(self, child);
@@ -826,25 +876,27 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
         }
     }
 
+    const bool needsStaging = (strideBytes != rowBytes);
+    std::vector<uint8_t> staging;
+    uint8_t* renderDst = dstPixels;
+    if (needsStaging) {
+        staging.resize(rowBytes * static_cast<size_t>(bmpHeight));
+        renderDst = staging.data();
+    }
+
     // Clear only the dirty sub-rectangle rows in the target RGBA buffer
     const uint32_t bgPixel = m_page->props.color.color;
-    uint32_t* pixelRows = reinterpret_cast<uint32_t*>(dstPixels);
+    uint32_t* pixelRows = reinterpret_cast<uint32_t*>(renderDst);
     for (int y = y0; y < y1; ++y) {
         std::fill_n(pixelRows + static_cast<size_t>(y) * bmpWidth + x0, dirtyW, bgPixel);
     }
 
-    Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, dstPixels);
+    Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, renderDst);
     m_swPainter->setTarget(&targetImg);
     m_swPainter->beginFrame(1.0f);
     if (std::abs(scaleX - 1.0f) > 1e-4f || std::abs(scaleY - 1.0f) > 1e-4f) {
         m_swPainter->transform(Transform2D(scaleX, 0.0f, 0.0f, scaleY, 0.0f, 0.0f));
     }
-    Rect clipRect = Rect::ltrb(
-        static_cast<Dim>(x0) / scaleX,
-        static_cast<Dim>(y0) / scaleY,
-        static_cast<Dim>(x1) / scaleX,
-        static_cast<Dim>(y1) / scaleY
-    );
     m_swPainter->setClipRect(clipRect);
     m_page->draw(m_swPainter.get(), clipRect, /*rulelines=*/true);
     if (m_activeStroke && m_activeStroke->getElement() && m_activeStroke->getElement()->node) {
@@ -853,6 +905,18 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
     m_swPainter->endFrame();
     m_swPainter->setTarget(nullptr);
     targetImg.data = nullptr;
+
+    if (needsStaging) {
+        const size_t dirtyRowBytes = static_cast<size_t>(dirtyW) * 4;
+        const size_t x0Bytes = static_cast<size_t>(x0) * 4;
+        for (int y = y0; y < y1; ++y) {
+            std::memcpy(
+                dstPixels + static_cast<size_t>(y) * strideBytes + x0Bytes,
+                staging.data() + static_cast<size_t>(y) * rowBytes + x0Bytes,
+                dirtyRowBytes
+            );
+        }
+    }
 
     m_page->props.color = savedPagePropColor;
     for (auto it = savedNodeAttrs.rbegin(); it != savedNodeAttrs.rend(); ++it) {
@@ -1255,7 +1319,8 @@ void NativeCanvasSession::autoExpandForBounds(float maxRight, float maxBottom, i
 std::string NativeCanvasSession::endStroke(
     bool* outHeightExpanded,
     int* outNewHeight,
-    float* outDirtyBounds4
+    float* outDirtyBounds4,
+    bool serializeXml
 ) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (outHeightExpanded) *outHeightExpanded = false;
@@ -1307,6 +1372,9 @@ std::string NativeCanvasSession::endStroke(
         }
     }
 
+    if (!serializeXml) {
+        return "";
+    }
     MemStream xmlBuf;
     SvgWriter::save(elem->node, xmlBuf, "");
     return std::string(xmlBuf.data(), xmlBuf.size());
@@ -2254,6 +2322,7 @@ bool NativeCanvasSession::lockContentAsTemplate() {
     if (!m_page->ruleNode) {
         m_page->generateRuleLayer(m_page->props.color, m_page->props.width, m_page->props.height);
     }
+    if (!m_page->ruleNode) return false;
     m_page->ruleNode->removeClass("write-std-ruling");
     m_page->ruleNode->addClass("customruling");
     m_page->isCustomRuling = true;
@@ -2275,13 +2344,15 @@ bool NativeCanvasSession::lockContentAsTemplate() {
         m_doc->history = new UndoHistory;
     }
     m_page->contentNode->setAttr("rulingstyle", "custom");
-    m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+    if (m_page->svgDoc) {
+        m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+    }
     return true;
 }
 
 bool NativeCanvasSession::unlockTemplateToContent() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (!m_page || !m_page->ruleNode) return false;
+    if (!m_page || !m_page->ruleNode || !m_page->contentNode) return false;
     clearSelection();
 
     std::vector<SvgNode*> customNodes;
@@ -2312,7 +2383,9 @@ bool NativeCanvasSession::unlockTemplateToContent() {
     m_rulingStyle = RULING_STANDARD;
     m_page->isCustomRuling = false;
     rebuildProceduralRuleLayer();
-    m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+    if (m_page->svgDoc) {
+        m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+    }
     return true;
 }
 
@@ -2326,7 +2399,9 @@ bool NativeCanvasSession::clearCustomTemplate() {
     m_rulingStyle = RULING_STANDARD;
     m_page->isCustomRuling = false;
     rebuildProceduralRuleLayer();
-    m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+    if (m_page->svgDoc) {
+        m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+    }
     return true;
 }
 
@@ -2353,11 +2428,14 @@ bool NativeCanvasSession::insertImageBytes(
         if (!m_page->ruleNode) {
             m_page->generateRuleLayer(m_page->props.color, pageW, pageH);
         }
+        if (!m_page->ruleNode) return false;
         m_page->ruleNode->removeClass("write-std-ruling");
         m_page->ruleNode->addClass("customruling");
         m_page->isCustomRuling = true;
         m_rulingStyle = RULING_CUSTOM_DESIGNER;
-        m_page->contentNode->setAttr("rulingstyle", "custom");
+        if (m_page->contentNode) {
+            m_page->contentNode->setAttr("rulingstyle", "custom");
+        }
 
         // Fit to page width and anchor at top (y=0) so the background template fills the canvas
         // rather than floating zoomed-out in the vertical middle of an oversized page.
@@ -2374,6 +2452,8 @@ bool NativeCanvasSession::insertImageBytes(
             if (m_page->svgDoc) {
                 m_page->svgDoc->setViewBox(Rect());
             }
+            m_width = static_cast<int>(std::ceil(m_page->width()));
+            m_height = static_cast<int>(std::ceil(m_page->height()));
         }
         Rect bbox = Rect::ltwh(dstX, dstY, dstW, dstH);
 
@@ -2390,7 +2470,9 @@ bool NativeCanvasSession::insertImageBytes(
             }
         }
         m_page->ruleNode->addChild(svgImg, afterRect);
-        m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+        if (m_page->svgDoc) {
+            m_page->svgDoc->setDirty(SvgNode::PIXELS_DIRTY);
+        }
         if (outBounds4) {
             outBounds4[0] = outBounds4[1] = outBounds4[2] = outBounds4[3] = 0.0f;
         }
@@ -2419,6 +2501,23 @@ bool NativeCanvasSession::insertImageBytes(
         computeSelectionBounds(outBounds4);
         return true;
     }
+}
+
+NativeCanvasSession::PageInfoSnapshot NativeCanvasSession::getPageInfoSnapshot() const {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    PageInfoSnapshot snap{};
+    snap.width = m_width;
+    snap.height = m_height;
+    snap.xRuling = m_xRuling;
+    snap.yRuling = m_yRuling;
+    snap.marginLeft = m_page ? static_cast<int>(m_page->marginLeft()) : 0;
+    snap.paperColorArgb = m_page ? static_cast<int>(m_page->color().argb()) : static_cast<int>(0xFFFFFDF8);
+    snap.ruleColorArgb = m_page ? static_cast<int>(m_page->props.ruleColor.argb()) : static_cast<int>(0xFF4A90E2);
+    snap.strokeCount = m_page ? m_page->strokeCount() : 0;
+    snap.rulingStyle = m_rulingStyle;
+    snap.hasCustomTemplateNodes = m_page && m_page->ruleNode && m_page->isCustomRuling &&
+        m_page->ruleNode->children().size() > 1;
+    return snap;
 }
 
 bool NativeCanvasSession::hasCustomTemplateNodes() const {
@@ -2450,13 +2549,31 @@ int NativeCanvasSession::strokeCount() const {
 bool NativeCanvasSession::undo() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_doc || !m_doc->history || !m_doc->history->canUndo()) return false;
+    const int prevW = m_width;
+    const int prevH = m_height;
+    const int prevXRuling = m_xRuling;
+    const int prevYRuling = m_yRuling;
+    const int prevMarginLeft = m_page ? static_cast<int>(m_page->marginLeft()) : 0;
+    const uint32_t prevPaperColor = m_page ? m_page->props.color.argb() : 0;
+    const uint32_t prevRuleColor = m_page ? m_page->props.ruleColor.argb() : 0;
     m_doc->history->undo();
     if (m_page) {
         m_width = static_cast<int>(m_page->width());
         m_height = static_cast<int>(m_page->height());
         m_xRuling = static_cast<int>(m_page->xruling());
         m_yRuling = static_cast<int>(m_page->yruling());
-        rebuildProceduralRuleLayer();
+        const bool pageOrRulingChanged =
+            m_width != prevW ||
+            m_height != prevH ||
+            m_xRuling != prevXRuling ||
+            m_yRuling != prevYRuling ||
+            static_cast<int>(m_page->marginLeft()) != prevMarginLeft ||
+            m_page->props.color.argb() != prevPaperColor ||
+            m_page->props.ruleColor.argb() != prevRuleColor ||
+            !m_page->ruleNode;
+        if (pageOrRulingChanged) {
+            rebuildProceduralRuleLayer();
+        }
     }
     sanitizeSelection();
     return true;
@@ -2465,13 +2582,31 @@ bool NativeCanvasSession::undo() {
 bool NativeCanvasSession::redo() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_doc || !m_doc->history || !m_doc->history->canRedo()) return false;
+    const int prevW = m_width;
+    const int prevH = m_height;
+    const int prevXRuling = m_xRuling;
+    const int prevYRuling = m_yRuling;
+    const int prevMarginLeft = m_page ? static_cast<int>(m_page->marginLeft()) : 0;
+    const uint32_t prevPaperColor = m_page ? m_page->props.color.argb() : 0;
+    const uint32_t prevRuleColor = m_page ? m_page->props.ruleColor.argb() : 0;
     m_doc->history->redo();
     if (m_page) {
         m_width = static_cast<int>(m_page->width());
         m_height = static_cast<int>(m_page->height());
         m_xRuling = static_cast<int>(m_page->xruling());
         m_yRuling = static_cast<int>(m_page->yruling());
-        rebuildProceduralRuleLayer();
+        const bool pageOrRulingChanged =
+            m_width != prevW ||
+            m_height != prevH ||
+            m_xRuling != prevXRuling ||
+            m_yRuling != prevYRuling ||
+            static_cast<int>(m_page->marginLeft()) != prevMarginLeft ||
+            m_page->props.color.argb() != prevPaperColor ||
+            m_page->props.ruleColor.argb() != prevRuleColor ||
+            !m_page->ruleNode;
+        if (pageOrRulingChanged) {
+            rebuildProceduralRuleLayer();
+        }
     }
     sanitizeSelection();
     return true;
@@ -2498,10 +2633,13 @@ static bool lockDesktopBitmapAndRender(
     jclass cls = env->GetObjectClass(bitmap);
     if (!cls) return false;
     jfieldID wField = env->GetFieldID(cls, "width", "I");
+    if (!wField) { env->ExceptionClear(); return false; }
     jfieldID hField = env->GetFieldID(cls, "height", "I");
+    if (!hField) { env->ExceptionClear(); return false; }
     jfieldID pxField = env->GetFieldID(cls, "rgbaPixels", "[B");
+    if (!pxField) { env->ExceptionClear(); return false; }
     jfieldID genField = env->GetFieldID(cls, "generation", "I");
-    if (!wField || !hField || !pxField) return false;
+    if (!genField) { env->ExceptionClear(); }
 
     const int w = env->GetIntField(bitmap, wField);
     const int h = env->GetIntField(bitmap, hField);
@@ -2608,7 +2746,7 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderToBitmap(
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
         return JNI_FALSE;
     }
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.stride < info.width * 4) {
         return JNI_FALSE;
     }
     void* pixels = nullptr;
@@ -2618,7 +2756,10 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderToBitmap(
     bool ok = session->renderToPixels(
         reinterpret_cast<uint8_t*>(pixels),
         static_cast<int>(info.width),
-        static_cast<int>(info.height)
+        static_cast<int>(info.height),
+        0.0f,
+        0.0f,
+        static_cast<int>(info.stride)
     );
     AndroidBitmap_unlockPixels(env, bitmap);
     return ok ? JNI_TRUE : JNI_FALSE;
@@ -2639,7 +2780,7 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderTileToBitmap(
 #ifdef __ANDROID__
     AndroidBitmapInfo info{};
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return JNI_FALSE;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.stride < info.width * 4) return JNI_FALSE;
     void* pixels = nullptr;
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
         return JNI_FALSE;
@@ -2649,7 +2790,8 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderTileToBitmap(
         static_cast<int>(info.width),
         static_cast<int>(info.height),
         originX,
-        originY
+        originY,
+        static_cast<int>(info.stride)
     );
     AndroidBitmap_unlockPixels(env, bitmap);
     return ok ? JNI_TRUE : JNI_FALSE;
@@ -2679,7 +2821,7 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderDirtyRectToBitmap(
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
         return JNI_FALSE;
     }
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.stride < info.width * 4) {
         return JNI_FALSE;
     }
     void* pixels = nullptr;
@@ -2693,7 +2835,8 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderDirtyRectToBitmap(
         left,
         top,
         right,
-        bottom
+        bottom,
+        static_cast<int>(info.stride)
     );
     AndroidBitmap_unlockPixels(env, bitmap);
     return ok ? JNI_TRUE : JNI_FALSE;
@@ -3213,17 +3356,18 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeGetPageInfo(
 ) {
     auto* session = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
     if (!session || !outInfo10 || env->GetArrayLength(outInfo10) < 8) return;
+    const auto snap = session->getPageInfoSnapshot();
     jint info[10] = {
-        session->width(),
-        session->height(),
-        session->xRuling(),
-        session->yRuling(),
-        session->marginLeft(),
-        session->paperColorArgb(),
-        session->ruleColorArgb(),
-        session->strokeCount(),
-        session->rulingStyle(),
-        session->hasCustomTemplateNodes() ? 1 : 0
+        snap.width,
+        snap.height,
+        snap.xRuling,
+        snap.yRuling,
+        snap.marginLeft,
+        snap.paperColorArgb,
+        snap.ruleColorArgb,
+        snap.strokeCount,
+        snap.rulingStyle,
+        snap.hasCustomTemplateNodes ? 1 : 0
     };
     jsize len = std::min<jsize>(10, env->GetArrayLength(outInfo10));
     env->SetIntArrayRegion(outInfo10, 0, len, info);
@@ -3428,7 +3572,7 @@ void wn_session_end_stroke(int64_t handle, int* outDimsAndDirty6) {
     bool expanded = false;
     int newH = s->height();
     float dirty[4] = {0, 0, 0, 0};
-    s->endStroke(&expanded, &newH, dirty);
+    s->endStroke(&expanded, &newH, dirty, /*serializeXml=*/false);
     if (outDimsAndDirty6) {
         outDimsAndDirty6[0] = s->width();
         outDimsAndDirty6[1] = newH;
@@ -3734,14 +3878,15 @@ bool wn_session_set_page_setup(
 bool wn_session_get_page_info(int64_t handle, int* outInfo8) {
     auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
     if (!s || !outInfo8) return false;
-    outInfo8[0] = s->width();
-    outInfo8[1] = s->height();
-    outInfo8[2] = s->xRuling();
-    outInfo8[3] = s->yRuling();
-    outInfo8[4] = s->marginLeft();
-    outInfo8[5] = s->paperColorArgb();
-    outInfo8[6] = s->ruleColorArgb();
-    outInfo8[7] = s->rulingStyle();
+    const auto snap = s->getPageInfoSnapshot();
+    outInfo8[0] = snap.width;
+    outInfo8[1] = snap.height;
+    outInfo8[2] = snap.xRuling;
+    outInfo8[3] = snap.yRuling;
+    outInfo8[4] = snap.marginLeft;
+    outInfo8[5] = snap.paperColorArgb;
+    outInfo8[6] = snap.ruleColorArgb;
+    outInfo8[7] = snap.rulingStyle;
     return true;
 }
 

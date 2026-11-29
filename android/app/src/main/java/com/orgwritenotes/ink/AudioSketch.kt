@@ -136,24 +136,51 @@ object AudioSketchRecorder {
         }.getOrDefault(emptyList())
     }
 
-    fun play(session: AudioSession, fromMs: Long = 0L, onDone: () -> Unit = {}) {
+    @Synchronized
+    fun play(session: AudioSession, fromMs: Long = 0L, onDone: () -> Unit = {}): Boolean {
         stopPlayback()
-        player = MediaPlayer().apply {
-            setDataSource(session.audioPath)
-            prepare()
-            seekTo(fromMs.toInt())
-            setOnCompletionListener { stopPlayback(); onDone() }
-            start()
+        val mp = MediaPlayer()
+        return try {
+            mp.setDataSource(session.audioPath)
+            mp.prepare()
+            if (fromMs > 0L) mp.seekTo(fromMs.toInt())
+            mp.setOnCompletionListener {
+                stopPlayback()
+                onDone()
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                stopPlayback()
+                onDone()
+                true
+            }
+            mp.start()
+            player = mp
+            true
+        } catch (_: Exception) {
+            runCatching { mp.release() }
+            player = null
+            onDone()
+            false
         }
     }
 
-    fun positionMs(): Long = player?.currentPosition?.toLong() ?: 0L
-    fun isPlaying(): Boolean = player?.isPlaying == true
-    fun seekTo(ms: Long) { player?.seekTo(ms.toInt()) }
+    @Synchronized
+    fun positionMs(): Long = runCatching { player?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
 
+    @Synchronized
+    fun isPlaying(): Boolean = runCatching { player?.isPlaying == true }.getOrDefault(false)
+
+    @Synchronized
+    fun seekTo(ms: Long) {
+        runCatching { player?.seekTo(ms.coerceAtLeast(0L).toInt()) }
+    }
+
+    @Synchronized
     fun stopPlayback() {
-        player?.let { runCatching { it.stop() }; it.release() }
+        val p = player ?: return
         player = null
+        runCatching { p.stop() }
+        runCatching { p.release() }
     }
 }
 

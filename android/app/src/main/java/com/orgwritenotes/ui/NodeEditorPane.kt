@@ -43,6 +43,9 @@ import com.orgwritenotes.ink.WritePenTip
 import com.orgwritenotes.ink.WriteSelectionState
 import com.orgwritenotes.model.*
 import com.orgwritenotes.sync.ConnectionState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.orgwritenotes.sync.EmacsSyncClient
 import kotlinx.coroutines.delay
 
@@ -128,20 +131,11 @@ internal fun HybridNodeEditorPane(
         mutableStateOf(inkBlocks.size)
     }
     val canvasViews = remember(snapshot.nodeId) {
-        mutableStateMapOf<String, WriteCanvasBlockView>()
+        HashMap<String, WriteCanvasBlockView>()
     }
     // Window bounds of the scrolling block list: the Onyx pen layer must not paint outside it (e.g. over the toolbar).
     var blockListClip by remember { mutableStateOf<android.graphics.Rect?>(null) }
-    // Sync adaptive theme from Emacs to all active canvas views (always light on E-Ink)
     val emacsTheme by syncClient.emacsTheme.collectAsState()
-    LaunchedEffect(emacsTheme, canvasViews.size, isEInk) {
-        val effectiveDark = !isEInk && emacsTheme.isDark
-        val bgArgb = emacsTheme.resolvedDarkBgArgb()
-        val fgArgb = emacsTheme.resolvedDarkFgArgb()
-        canvasViews.values.forEach { view ->
-            view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-        }
-    }
 
     // Shared Stylus Labs Write Tool State across inline drawings
     var activeMode by remember(snapshot.nodeId) { mutableStateOf(StylusToolMode.PEN) }
@@ -197,14 +191,18 @@ internal fun HybridNodeEditorPane(
     val activeInkBlock = remember(inkBlocks, activeInkBlockId) {
         inkBlocks.find { it.blockId == activeInkBlockId } ?: inkBlocks.firstOrNull()
     }
-    val activeCanvasView = activeInkBlock?.let { canvasViews[it.blockId] }
+    var activeCanvasView by remember(snapshot.nodeId) { mutableStateOf<WriteCanvasBlockView?>(null) }
+    LaunchedEffect(activeInkBlock?.blockId) {
+        activeCanvasView = activeInkBlock?.let { canvasViews[it.blockId] }
+    }
 
     // Consume pending shared image from Android Intent.ACTION_SEND (Tier 4.2)
     val pendingSharedImage by syncClient.pendingSharedImageBytes.collectAsState()
     LaunchedEffect(pendingSharedImage, activeCanvasView, inkBlocks.size) {
         val imgBytes = pendingSharedImage ?: return@LaunchedEffect
-        if (activeCanvasView != null) {
-            activeCanvasView.insertImageBytes(imgBytes, asBackground = false)
+        val targetView = activeCanvasView ?: activeInkBlock?.let { canvasViews[it.blockId] }
+        if (targetView != null) {
+            targetView.insertImageBytes(imgBytes, asBackground = false)
             syncClient.clearPendingSharedImageBytes()
         } else if (inkBlocks.isEmpty()) {
             syncClient.insertInkBlock(snapshot.nodeId, afterLine = 0)
@@ -212,18 +210,23 @@ internal fun HybridNodeEditorPane(
     }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bytes = stream.readBytes()
-                    if (bytes.isNotEmpty()) {
-                        activeCanvasView?.insertImageBytes(bytes, asBackground = false)
-                    }
+            val appContext = context.applicationContext
+            scope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }.getOrNull()
                 }
-            } catch (_: Exception) {}
+                if (bytes != null && bytes.isNotEmpty()) {
+                    (activeCanvasView ?: activeInkBlock?.let { canvasViews[it.blockId] })
+                        ?.insertImageBytes(bytes, asBackground = false)
+                }
+            }
         }
     }
 
@@ -726,8 +729,13 @@ internal fun HybridNodeEditorPane(
                                 },
                                 onConvertToText = {
                                     wakeUpToolbar()
-                                    ocrDraftText = activeCanvasView?.recognizeSelectionOcr().orEmpty()
-                                    showOcrDialog = true
+                                    val cv = activeCanvasView ?: activeInkBlock?.let { canvasViews[it.blockId] }
+                                    if (cv != null) {
+                                        scope.launch {
+                                            ocrDraftText = withContext(Dispatchers.Default) { cv.recognizeSelectionOcr() }
+                                            showOcrDialog = true
+                                        }
+                                    }
                                 },
                                 onDelete = {
                                     wakeUpToolbar()
@@ -988,10 +996,14 @@ internal fun HybridNodeEditorPane(
                                 onRegisterView = { view ->
                                     view.rawClipWindowRect = blockListClip
                                     if (canvasViews[block.blockId] !== view) canvasViews[block.blockId] = view
+                                    if (activeInkBlock?.blockId == block.blockId && activeCanvasView !== view) {
+                                        activeCanvasView = view
+                                    }
                                 },
                                 onUnregisterView = { view ->
                                     // Scrolled off / deleted: drop the reference so detached native views aren't retained.
                                     if (canvasViews[block.blockId] === view) canvasViews.remove(block.blockId)
+                                    if (activeCanvasView === view) activeCanvasView = null
                                 },
                                 onActivateDrawing = { view ->
                                     val switchedBlock = activeInkBlockId != block.blockId
@@ -1195,7 +1207,8 @@ internal fun HybridNodeEditorPane(
         if (inlineToolbarAtBottom) inlineToolbarSection()
     }
 
-    if (showPageSetupDialog && activeCanvasView != null) {
+    val pageSetupTargetView = activeCanvasView
+    if (showPageSetupDialog && pageSetupTargetView != null) {
         WritePageSetupModal(
             currentSetup = pageSetup,
             onDismiss = {
@@ -1203,7 +1216,7 @@ internal fun HybridNodeEditorPane(
                 wakeUpToolbar()
             },
             onApplyFull = { w, h, xRule, yRule, marginL, paperBg, ruleFg, style ->
-                activeCanvasView.applyPageSetup(
+                pageSetupTargetView.applyPageSetup(
                     newWidth = w,
                     newHeight = h,
                     newXRuling = xRule,
@@ -1217,23 +1230,23 @@ internal fun HybridNodeEditorPane(
                 wakeUpToolbar()
             },
             onLockContentAsTemplate = {
-                activeCanvasView.lockCurrentDrawingAsTemplate()
-                pageSetup = activeCanvasView.queryPageSetupState()
+                pageSetupTargetView.lockCurrentDrawingAsTemplate()
+                pageSetup = pageSetupTargetView.queryPageSetupState()
             },
             onUnlockTemplateToContent = {
-                activeCanvasView.unlockTemplateBackgroundToEdit()
-                pageSetup = activeCanvasView.queryPageSetupState()
+                pageSetupTargetView.unlockTemplateBackgroundToEdit()
+                pageSetup = pageSetupTargetView.queryPageSetupState()
             },
             onClearCustomTemplate = {
-                activeCanvasView.clearCustomTemplateBackground()
-                pageSetup = activeCanvasView.queryPageSetupState()
+                pageSetupTargetView.clearCustomTemplateBackground()
+                pageSetup = pageSetupTargetView.queryPageSetupState()
             },
             onInsertImage = { bytes, asBackground ->
-                activeCanvasView.insertImageBytes(bytes, asBackground = asBackground)
-                pageSetup = activeCanvasView.queryPageSetupState()
+                pageSetupTargetView.insertImageBytes(bytes, asBackground = asBackground)
+                pageSetup = pageSetupTargetView.queryPageSetupState()
             },
             onSetTemplateOpacity = { op ->
-                activeCanvasView.setTemplateImageOpacity(op)
+                pageSetupTargetView.setTemplateImageOpacity(op)
             }
         )
     }
