@@ -1,10 +1,7 @@
 import Foundation
-#if canImport(Network)
-import Network
-#endif
 
-/// Newline-delimited JSON-RPC 2.0 client for communicating with `org-writenotes.el` in Emacs.
-/// Supports both USB (`iproxy 9876 9876`) and LAN / Tailscale TCP connections on iPadOS.
+/// RFC 6455 WebSocket + JSON-RPC 2.0 client communicating with `org-writenotes` in GNU Emacs.
+/// Uses `URLSessionWebSocketTask` (automatic HTTP 101 upgrade + client frame masking) and Protocol v2.
 public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
     public enum ConnectionState: String, Equatable, Sendable {
         case disconnected
@@ -15,6 +12,8 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
 
     @Published public private(set) var state: ConnectionState = .disconnected
     @Published public private(set) var snapshot: OrgDocumentSnapshot = OrgDocumentSnapshot()
+    @Published public private(set) var outlineNodes: [OrgNodeSummaryItem] = []
+    @Published public private(set) var agendaNodes: [OrgNodeSummaryItem] = []
     @Published public private(set) var serverCapabilities: [String] = []
     @Published public private(set) var activeConflict: SketchConflictInfo?
     @Published public private(set) var statusMessage: String = "Disconnected"
@@ -22,40 +21,44 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
     public let offlineStore: OfflineSyncStore
     private var nextRequestId: Int = 1
     private let lock = NSLock()
-    private var receiveBuffer = Data()
+    private var sessionEstablished: Bool = false
     private var pendingCallbacks: [Int: (Result<[String: Any], Error>) -> Void] = [:]
-
-    #if canImport(Network)
-    private var connection: NWConnection?
-    private let networkQueue = DispatchQueue(label: "com.orgwritenotes.ios.network", qos: .userInteractive)
-    #endif
+    private var knownEtags: [String: String] = [:]
+    private var webSocketTask: URLSessionWebSocketTask?
+    private let urlSession: URLSession = URLSession(configuration: .default)
 
     public init(offlineStore: OfflineSyncStore = OfflineSyncStore()) {
         self.offlineStore = offlineStore
         if let cached = offlineStore.loadSnapshot() {
             self.snapshot = cached
+            for blk in cached.blocks {
+                if let f = blk.fileName, let e = blk.etag, !e.isEmpty {
+                    knownEtags[f] = e
+                }
+            }
         }
     }
 
-    // MARK: - JSON-RPC Framing (Testable across all platforms)
+    // MARK: - JSON-RPC 2.0 Codec (Testable across all platforms)
 
-    public func encodeRpcRequest(id: Int, method: String, params: [String: Any]) -> Data {
+    public func encodeRpcRequestText(id: Int, method: String, params: [String: Any]) -> String {
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
         ]
-        guard var data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
-            return Data()
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
         }
-        data.append(0x0A) // newline delimiter
-        return data
+        return text
     }
 
-    public func processIncomingLine(_ lineData: Data) {
-        guard !lineData.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: lineData, options: []) as? [String: Any] else {
+    public func processIncomingMessage(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
             return
         }
 
@@ -66,8 +69,9 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
             lock.unlock()
 
             if let errObj = json["error"] as? [String: Any] {
+                let code = (errObj["code"] as? Int) ?? -1
                 let msg = (errObj["message"] as? String) ?? "RPC Error"
-                cb?(.failure(NSError(domain: "OrgWriteNotesRPC", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])))
+                cb?(.failure(NSError(domain: "OrgWriteNotesRPC", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
             } else if let result = json["result"] as? [String: Any] {
                 cb?(.success(result))
             } else {
@@ -85,120 +89,208 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
 
     private func handleServerNotification(method: String, params: [String: Any]) {
         switch method {
-        case "doc.snapshotChanged":
+        case "emacs.focusNode", "emacs.nodeModified":
             if let snap = Self.parseSnapshot(from: params) {
-                offlineStore.saveSnapshot(snap)
-                DispatchQueue.main.async {
-                    self.snapshot = snap
-                }
+                applyParsedSnapshot(snap)
             }
-        case "ink.externalChange":
-            requestSnapshot()
+        case "emacs.zoomInkBlock":
+            if let snapDict = params["snapshot"] as? [String: Any],
+               let snap = Self.parseSnapshot(from: snapDict) {
+                applyParsedSnapshot(snap)
+            }
         default:
             break
         }
     }
 
+    private func applyParsedSnapshot(_ snap: OrgDocumentSnapshot) {
+        lock.lock()
+        for blk in snap.blocks {
+            if let f = blk.fileName, let e = blk.etag, !e.isEmpty {
+                knownEtags[f] = e
+            }
+        }
+        lock.unlock()
+        offlineStore.saveSnapshot(snap)
+        DispatchQueue.main.async {
+            self.snapshot = snap
+        }
+    }
+
+    public static func parseNodeSummaries(from dict: [String: Any]) -> [OrgNodeSummaryItem] {
+        let rawNodes = (dict["nodes"] as? [[String: Any]]) ?? []
+        var items: [OrgNodeSummaryItem] = []
+        items.reserveCapacity(rawNodes.count)
+        for n in rawNodes {
+            guard let nodeId = n["nodeId"] as? String, !nodeId.isEmpty else { continue }
+            items.append(OrgNodeSummaryItem(
+                nodeId: nodeId,
+                filePath: (n["filePath"] as? String) ?? "",
+                title: (n["title"] as? String) ?? "Untitled",
+                level: (n["level"] as? Int) ?? 1,
+                todoKeyword: (n["todoKeyword"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
+                priority: (n["priority"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
+                tags: (n["tags"] as? [String]) ?? [],
+                scheduled: (n["scheduled"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
+                deadline: (n["deadline"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
+                agendaLabel: (n["agendaLabel"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
+                sketchCount: (n["sketchCount"] as? Int) ?? 0
+            ))
+        }
+        return items
+    }
+
     public static func parseSnapshot(from dict: [String: Any]) -> OrgDocumentSnapshot? {
-        let filePath = (dict["filePath"] as? String) ?? (dict["file"] as? String) ?? ""
-        let title = (dict["title"] as? String) ?? URL(fileURLWithPath: filePath).lastPathComponent
+        let nodeId = (dict["nodeId"] as? String) ?? ""
+        guard !nodeId.isEmpty else { return nil }
+        let etag = (dict["etag"] as? String) ?? ""
+        let filePath = (dict["filePath"] as? String) ?? ""
+        let header = (dict["header"] as? [String: Any]) ?? [:]
+        let title = (header["title"] as? String)
+            ?? (dict["title"] as? String)
+            ?? "Untitled"
+        let level = (header["level"] as? Int) ?? 1
+        let todo = (header["todoKeyword"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 }
+        let tags = (header["tags"] as? [String]) ?? []
+
         let rawBlocks = (dict["blocks"] as? [[String: Any]]) ?? []
         var blocks: [OrgBlockNode] = []
         blocks.reserveCapacity(rawBlocks.count)
-        for b in rawBlocks {
-            let nodeId = (b["nodeId"] as? String) ?? (b["id"] as? String) ?? UUID().uuidString
-            let type = (b["type"] as? String) ?? "paragraph"
+        for (idx, b) in rawBlocks.enumerated() {
+            let blockId = (b["blockId"] as? String) ?? "blk-\(idx)"
+            let rawType = (b["type"] as? String) ?? "paragraph"
+            let normalizedType = (rawType == "ink") ? "ink_canvas" : rawType
+            let checklistItems: [OrgChecklistItemModel]? = (b["items"] as? [[String: Any]])?.enumerated().map { i, item in
+                OrgChecklistItemModel(
+                    index: (item["index"] as? Int) ?? i,
+                    line: (item["line"] as? Int) ?? 0,
+                    state: (item["state"] as? String) ?? "unchecked",
+                    text: (item["text"] as? String) ?? ""
+                )
+            }
             blocks.append(OrgBlockNode(
+                blockId: blockId,
                 nodeId: nodeId,
-                type: type,
+                type: normalizedType,
                 level: b["level"] as? Int,
                 title: b["title"] as? String,
                 todoState: b["todoState"] as? String,
                 tags: b["tags"] as? [String],
                 text: b["text"] as? String,
+                language: b["language"] as? String,
+                checklistItems: checklistItems,
                 fileName: b["fileName"] as? String,
-                svgzBase64: b["svgzBase64"] as? String,
-                etag: b["etag"] as? String,
+                linkText: b["linkText"] as? String,
+                svgzBase64: (b["svgzBase64"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
+                etag: (b["etag"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 },
                 width: b["width"] as? Int,
-                height: b["height"] as? Int
+                height: b["height"] as? Int,
+                xRuling: b["xRuling"] as? Int,
+                yRuling: b["yRuling"] as? Int
             ))
         }
-        return OrgDocumentSnapshot(filePath: filePath, title: title.isEmpty ? "Org Buffer" : title, blocks: blocks)
+        return OrgDocumentSnapshot(
+            nodeId: nodeId,
+            etag: etag,
+            filePath: filePath,
+            title: title,
+            level: level,
+            todoKeyword: todo,
+            tags: tags,
+            blocks: blocks
+        )
     }
 
-    // MARK: - Network Connection Lifecycle
+    // MARK: - WebSocket Lifecycle
 
     public func connect(config: ConnectionConfig) {
-        #if canImport(Network)
         disconnect()
+        guard let wsURL = config.webSocketURL else {
+            DispatchQueue.main.async {
+                self.state = .error
+                self.statusMessage = "Invalid WebSocket URL"
+            }
+            return
+        }
+
         DispatchQueue.main.async {
             self.state = .connecting
             self.statusMessage = "Connecting to \(config.host):\(config.port)…"
         }
-        let host = NWEndpoint.Host(config.host)
-        guard let port = NWEndpoint.Port(rawValue: config.port) else { return }
-        let conn = NWConnection(host: host, port: port, using: .tcp)
-        self.connection = conn
 
-        conn.stateUpdateHandler = { [weak self] newState in
-            guard let self = self else { return }
-            switch newState {
-            case .ready:
-                DispatchQueue.main.async {
-                    self.state = .connected
-                    self.statusMessage = "Connected to \(config.host):\(config.port)"
-                }
-                self.receiveLoop(on: conn)
-                self.sendHello(token: config.token)
-            case .failed(let err):
-                DispatchQueue.main.async {
-                    self.state = .error
-                    self.statusMessage = "Connection failed: \(err.localizedDescription)"
-                }
-            case .cancelled:
-                DispatchQueue.main.async {
-                    self.state = .disconnected
-                    self.statusMessage = "Disconnected"
-                }
-            default:
-                break
-            }
-        }
-        conn.start(queue: networkQueue)
-        #endif
+        var request = URLRequest(url: wsURL)
+        request.timeoutInterval = 10
+        let task = urlSession.webSocketTask(with: request)
+        lock.lock()
+        self.webSocketTask = task
+        self.sessionEstablished = false
+        lock.unlock()
+
+        task.resume()
+        receiveNextMessage(on: task)
+        sendHello(token: config.token, host: config.host, port: config.port)
     }
 
     public func disconnect() {
-        #if canImport(Network)
-        connection?.cancel()
-        connection = nil
-        #endif
+        lock.lock()
+        let task = webSocketTask
+        webSocketTask = nil
+        sessionEstablished = false
+        let callbacks = pendingCallbacks.values
+        pendingCallbacks.removeAll()
+        lock.unlock()
+
+        task?.cancel(with: .goingAway, reason: nil)
+        let cancelErr = NSError(domain: "OrgWriteNotesRPC", code: -32000, userInfo: [NSLocalizedDescriptionKey: "Disconnected"])
+        for cb in callbacks {
+            cb(.failure(cancelErr))
+        }
         DispatchQueue.main.async {
             self.state = .disconnected
             self.statusMessage = "Disconnected"
         }
     }
 
-    #if canImport(Network)
-    private func receiveLoop(on conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+    private func receiveNextMessage(on task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
             guard let self = self else { return }
-            if let data = data, !data.isEmpty {
-                self.receiveBuffer.append(data)
-                while let nlIndex = self.receiveBuffer.firstIndex(of: 0x0A) {
-                    let line = self.receiveBuffer.subdata(in: 0..<nlIndex)
-                    self.receiveBuffer.removeSubrange(0...nlIndex)
-                    self.processIncomingLine(line)
+            self.lock.lock()
+            let isCurrent = (self.webSocketTask === task)
+            self.lock.unlock()
+            guard isCurrent else { return }
+
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let text):
+                    self.processIncomingMessage(text)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) {
+                        self.processIncomingMessage(text)
+                    }
+                @unknown default:
+                    break
                 }
-            }
-            if !isComplete && error == nil {
-                self.receiveLoop(on: conn)
+                self.receiveNextMessage(on: task)
+            case .failure(let err):
+                self.lock.lock()
+                self.sessionEstablished = false
+                self.webSocketTask = nil
+                let callbacks = self.pendingCallbacks.values
+                self.pendingCallbacks.removeAll()
+                self.lock.unlock()
+                for cb in callbacks {
+                    cb(.failure(err))
+                }
+                DispatchQueue.main.async {
+                    self.state = .error
+                    self.statusMessage = "Connection failed: \(err.localizedDescription)"
+                }
             }
         }
     }
-    #endif
 
-    // MARK: - Protocol v2 RPC Calls
+    // MARK: - Protocol v2 RPC Methods
 
     public func call(
         method: String,
@@ -208,48 +300,159 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
         lock.lock()
         let id = nextRequestId
         nextRequestId += 1
+        let task = webSocketTask
         if let completion = completion {
             pendingCallbacks[id] = completion
         }
         lock.unlock()
 
-        let frame = encodeRpcRequest(id: id, method: method, params: params)
-        #if canImport(Network)
-        connection?.send(content: frame, completion: .contentProcessed { _ in })
-        #endif
+        guard let task = task else {
+            lock.lock()
+            let cb = pendingCallbacks.removeValue(forKey: id)
+            lock.unlock()
+            cb?(.failure(NSError(domain: "OrgWriteNotesRPC", code: -32000, userInfo: [NSLocalizedDescriptionKey: "Not connected"])))
+            return
+        }
+
+        let text = encodeRpcRequestText(id: id, method: method, params: params)
+        task.send(.string(text)) { [weak self] err in
+            guard let err = err, let self = self else { return }
+            self.lock.lock()
+            let cb = self.pendingCallbacks.removeValue(forKey: id)
+            self.lock.unlock()
+            cb?(.failure(err))
+        }
     }
 
-    private func sendHello(token: String) {
-        call(
-            method: "session.hello",
-            params: [
-                "client": "org-writenotes-ipados",
-                "protocolVersion": 2,
-                "token": token
-            ]
-        ) { [weak self] result in
+    private func sendHello(token: String, host: String, port: UInt16) {
+        var params: [String: Any] = [
+            "clientName": "iPad",
+            "version": "0.2.0",
+            "protocolVersion": 2
+        ]
+        if !token.isEmpty {
+            params["token"] = token
+        }
+        call(method: "session.hello", params: params) { [weak self] result in
             guard let self = self else { return }
-            if case .success(let res) = result {
+            switch result {
+            case .success(let res):
+                self.lock.lock()
+                self.sessionEstablished = true
+                self.lock.unlock()
                 let caps = (res["capabilities"] as? [String]) ?? []
+                let activeNodeId = (res["activeNodeId"] as? String).flatMap { $0 == "null" || $0.isEmpty ? nil : $0 }
                 DispatchQueue.main.async {
+                    self.state = .connected
+                    self.statusMessage = "Connected to \(host):\(port)"
                     self.serverCapabilities = caps
                 }
-                self.flushOfflineQueue()
-                self.requestSnapshot()
+                self.flushOfflineQueue {
+                    self.refreshOutline()
+                    self.refreshAgenda()
+                    if let activeNodeId = activeNodeId {
+                        self.fetchNode(nodeId: activeNodeId)
+                    }
+                }
+            case .failure(let err):
+                self.disconnect()
+                DispatchQueue.main.async {
+                    self.state = .error
+                    self.statusMessage = "Handshake failed: \(err.localizedDescription)"
+                }
             }
         }
     }
 
-    public func requestSnapshot() {
-        call(method: "doc.getSnapshot", params: [:]) { [weak self] result in
-            guard let self = self else { return }
-            if case .success(let res) = result, let snap = Self.parseSnapshot(from: res) {
-                self.offlineStore.saveSnapshot(snap)
-                DispatchQueue.main.async {
-                    self.snapshot = snap
-                }
+    public func refreshOutline() {
+        call(method: "node.list", params: ["filter": "buffer_outline", "query": ""]) { [weak self] result in
+            guard let self = self, case .success(let res) = result else { return }
+            let items = Self.parseNodeSummaries(from: res)
+            DispatchQueue.main.async {
+                self.outlineNodes = items
             }
         }
+    }
+
+    public func refreshAgenda() {
+        call(method: "node.list", params: ["filter": "agenda", "query": ""]) { [weak self] result in
+            guard let self = self, case .success(let res) = result else { return }
+            let items = Self.parseNodeSummaries(from: res)
+            DispatchQueue.main.async {
+                self.agendaNodes = items
+            }
+        }
+    }
+
+    public func fetchNode(nodeId: String) {
+        guard !nodeId.isEmpty else { return }
+        call(method: "node.get", params: ["nodeId": nodeId]) { [weak self] result in
+            guard let self = self, case .success(let res) = result,
+                  let snap = Self.parseSnapshot(from: res) else { return }
+            self.applyParsedSnapshot(snap)
+        }
+    }
+
+    public func toggleCheckbox(nodeId: String, item: OrgChecklistItemModel) {
+        let nextState = (item.state == "checked") ? "unchecked" : "checked"
+        call(
+            method: "node.toggleCheckbox",
+            params: [
+                "nodeId": nodeId,
+                "line": item.line,
+                "itemIndex": item.index,
+                "state": nextState
+            ]
+        ) { [weak self] result in
+            guard let self = self, case .success(let res) = result,
+                  let snap = Self.parseSnapshot(from: res) else { return }
+            self.applyParsedSnapshot(snap)
+        }
+    }
+
+    public func insertInkBlock(nodeId: String, width: Int = 1200, height: Int = 600) {
+        guard !nodeId.isEmpty else { return }
+        call(
+            method: "node.insertInkBlock",
+            params: [
+                "nodeId": nodeId,
+                "width": width,
+                "height": height,
+                "xRuling": 0,
+                "yRuling": 40
+            ]
+        ) { [weak self] result in
+            guard let self = self, case .success(let res) = result else { return }
+            if let snap = Self.parseSnapshot(from: res) {
+                self.applyParsedSnapshot(snap)
+            } else {
+                self.fetchNode(nodeId: nodeId)
+            }
+        }
+    }
+
+    public func sendStrokeDelta(
+        nodeId: String,
+        fileName: String,
+        pathXml: String,
+        canvasWidth: Int,
+        canvasHeight: Int
+    ) {
+        lock.lock()
+        let ready = sessionEstablished
+        lock.unlock()
+        guard ready, !pathXml.isEmpty else { return }
+        call(
+            method: "ink.delta",
+            params: [
+                "nodeId": nodeId,
+                "fileName": fileName,
+                "op": "stroke_add",
+                "pathXml": pathXml,
+                "canvasWidth": canvasWidth,
+                "canvasHeight": canvasHeight
+            ]
+        )
     }
 
     public func commitInk(
@@ -261,48 +464,59 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
         height: Int
     ) {
         let b64 = svgzData.base64EncodedString()
-        guard state == .connected else {
-            offlineStore.enqueueCommit(PendingInkCommit(
-                nodeId: nodeId,
-                fileName: fileName,
-                svgzBase64: b64,
-                baseEtag: baseEtag,
-                width: width,
-                height: height
-            ))
-            return
-        }
+        lock.lock()
+        let effectiveEtag = baseEtag ?? knownEtags[fileName]
+        let ready = sessionEstablished && webSocketTask != nil
+        lock.unlock()
 
+        let pendingItem = PendingInkCommit(
+            nodeId: nodeId,
+            fileName: fileName,
+            svgzBase64: b64,
+            baseEtag: effectiveEtag,
+            width: width,
+            height: height
+        )
+        // Always persist durably first; remove only when server ACKs!
+        offlineStore.enqueueCommit(pendingItem)
+        guard ready else { return }
+
+        sendCommitItem(pendingItem, completion: nil)
+    }
+
+    private func sendCommitItem(_ item: PendingInkCommit, completion: (() -> Void)?) {
         var params: [String: Any] = [
-            "nodeId": nodeId,
-            "fileName": fileName,
-            "svgzBase64": b64,
-            "width": width,
-            "height": height
+            "nodeId": item.nodeId,
+            "fileName": item.fileName,
+            "svgzBase64": item.svgzBase64,
+            "width": item.width,
+            "height": item.height
         ]
-        if let baseEtag = baseEtag {
+        if let baseEtag = item.baseEtag, !baseEtag.isEmpty {
             params["baseEtag"] = baseEtag
         }
         call(method: "ink.commit", params: params) { [weak self] result in
-            guard let self = self else { return }
+            guard let self = self else {
+                completion?()
+                return
+            }
             if case .success(let res) = result {
+                self.offlineStore.acknowledgeCommit(
+                    nodeId: item.nodeId,
+                    fileName: item.fileName,
+                    upToTimestamp: item.timestamp
+                )
+                if let newEtag = res["etag"] as? String, !newEtag.isEmpty, newEtag != "null" {
+                    self.lock.lock()
+                    self.knownEtags[item.fileName] = newEtag
+                    self.lock.unlock()
+                }
                 if let conflict = res["conflict"] as? Bool, conflict {
-                    self.fetchConflictInfo(nodeId: nodeId, fileName: fileName)
+                    self.fetchConflictInfo(nodeId: item.nodeId, fileName: item.fileName)
                 }
             }
+            completion?()
         }
-    }
-
-    public func sendLivePreview(nodeId: String, fileName: String, svgzData: Data) {
-        guard state == .connected else { return }
-        call(
-            method: "ink.livePreview",
-            params: [
-                "nodeId": nodeId,
-                "fileName": fileName,
-                "svgzBase64": svgzData.base64EncodedString()
-            ]
-        )
     }
 
     public func fetchConflictInfo(nodeId: String, fileName: String) {
@@ -323,37 +537,68 @@ public final class EmacsSyncClient: ObservableObject, @unchecked Sendable {
         }
     }
 
-    public func resolveConflict(nodeId: String, fileName: String, choice: String, mergedSvgzBase64: String? = nil) {
+    public func resolveConflict(
+        nodeId: String,
+        fileName: String,
+        conflictFile: String = "",
+        choice: String,
+        mergedSvgzBase64: String? = nil
+    ) {
         var params: [String: Any] = [
             "nodeId": nodeId,
             "fileName": fileName,
             "choice": choice
         ]
+        if !conflictFile.isEmpty {
+            params["conflictFile"] = conflictFile
+        }
         if let merged = mergedSvgzBase64 {
             params["svgzBase64"] = merged
         }
-        call(method: "ink.resolveConflict", params: params) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.activeConflict = nil
-                self?.requestSnapshot()
+        call(method: "ink.resolveConflict", params: params) { [weak self] result in
+            guard let self = self else { return }
+            if case .success(let res) = result,
+               let newEtag = res["etag"] as? String, !newEtag.isEmpty {
+                self.lock.lock()
+                self.knownEtags[fileName] = newEtag
+                self.lock.unlock()
             }
+            DispatchQueue.main.async {
+                self.activeConflict = nil
+            }
+            self.fetchNode(nodeId: nodeId)
         }
     }
 
-    public func flushOfflineQueue() {
-        let pending = offlineStore.dequeueAllCommits()
-        for item in pending {
-            if let data = Data(base64Encoded: item.svgzBase64) {
-                commitInk(
-                    nodeId: item.nodeId,
-                    fileName: item.fileName,
-                    svgzData: data,
-                    baseEtag: item.baseEtag,
-                    width: item.width,
-                    height: item.height
-                )
+    public func dismissConflict() {
+        DispatchQueue.main.async {
+            self.activeConflict = nil
+        }
+    }
+
+    /// Sequentially replays queued offline commits, deleting each item only after server ACK.
+    public func flushOfflineQueue(completion: (() -> Void)? = nil) {
+        let pending = offlineStore.peekCommits()
+        guard !pending.isEmpty else {
+            completion?()
+            return
+        }
+        func sendNext(_ index: Int) {
+            guard index < pending.count else {
+                completion?()
+                return
+            }
+            lock.lock()
+            let connected = sessionEstablished && webSocketTask != nil
+            lock.unlock()
+            guard connected else {
+                completion?()
+                return
+            }
+            sendCommitItem(pending[index]) {
+                sendNext(index + 1)
             }
         }
+        sendNext(0)
     }
 }
-

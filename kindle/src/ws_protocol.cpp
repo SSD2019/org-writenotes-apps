@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -16,6 +18,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -27,20 +30,75 @@ namespace {
 static constexpr char kBase64Table[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-static std::string jsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:   out += c;      break;
+static void fillRandomBytes(uint8_t* dst, size_t len) {
+    if (!dst || len == 0) return;
+    size_t filled = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        while (filled < len) {
+            ssize_t n = read(fd, dst + filled, len - filled);
+            if (n <= 0) break;
+            filled += static_cast<size_t>(n);
+        }
+        close(fd);
+    }
+#endif
+    if (filled < len) {
+        static thread_local std::mt19937 rng(
+            static_cast<uint32_t>(
+                std::random_device{}() ^
+                static_cast<uint32_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count()
+                )
+            )
+        );
+        std::uniform_int_distribution<int> dist(0, 255);
+        for (size_t i = filled; i < len; ++i) {
+            dst[i] = static_cast<uint8_t>(dist(rng));
         }
     }
-    return out;
+}
+
+static bool writeFileAtomically(const std::string& finalPath, const std::string& content) {
+    std::string tmpPath = finalPath + ".tmp";
+#if defined(__linux__) || defined(__APPLE__)
+    int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written < content.size()) {
+        ssize_t n = write(fd, content.data() + written, content.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmpPath.c_str());
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    if (close(fd) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    if (std::rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    return true;
+#else
+    std::ofstream ofs(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    if (!ofs.good()) return false;
+    ofs.close();
+    return std::rename(tmpPath.c_str(), finalPath.c_str()) == 0;
+#endif
 }
 
 static bool ensureDirectoryExists(const std::string& dirPath) {
@@ -71,6 +129,33 @@ static std::string readFileToString(const std::string& path) {
 }
 
 } // namespace
+
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char ch : s) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        switch (ch) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (uc < 0x20) {
+                    char hexBuf[8];
+                    std::snprintf(hexBuf, sizeof(hexBuf), "\\u%04x", static_cast<unsigned int>(uc));
+                    out += hexBuf;
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+        }
+    }
+    return out;
+}
 
 std::string base64Encode(const uint8_t* data, size_t len) {
     if (!data || len == 0) return "";
@@ -149,6 +234,14 @@ std::string buildNodeListJson(int id, const std::string& filter, const std::stri
         << ",\"method\":\"node.list\",\"params\":{"
         << "\"filter\":\"" << jsonEscape(filter) << "\","
         << "\"query\":\"" << jsonEscape(query) << "\"}}";
+    return oss.str();
+}
+
+std::string buildListGalleryJson(int id, bool omitBytes) {
+    std::ostringstream oss;
+    oss << "{\"jsonrpc\":\"2.0\",\"id\":" << id
+        << ",\"method\":\"sketch.listGallery\",\"params\":{"
+        << "\"omitBytes\":" << (omitBytes ? "true" : "false") << "}}";
     return oss.str();
 }
 
@@ -257,12 +350,31 @@ std::string extractJsonStringField(const std::string& json, const std::string& k
             while (p < json.size()) {
                 if (json[p] == '\\' && p + 1 < json.size()) {
                     char next = json[p + 1];
-                    if (next == '"' || next == '\\' || next == '/') val.push_back(next);
-                    else if (next == 'n') val.push_back('\n');
-                    else if (next == 'r') val.push_back('\r');
-                    else if (next == 't') val.push_back('\t');
-                    else val.push_back(next);
-                    p += 2;
+                    if (next == '"' || next == '\\' || next == '/') { val.push_back(next); p += 2; }
+                    else if (next == 'b') { val.push_back('\b'); p += 2; }
+                    else if (next == 'f') { val.push_back('\f'); p += 2; }
+                    else if (next == 'n') { val.push_back('\n'); p += 2; }
+                    else if (next == 'r') { val.push_back('\r'); p += 2; }
+                    else if (next == 't') { val.push_back('\t'); p += 2; }
+                    else if (next == 'u' && p + 5 < json.size()) {
+                        std::string hex = json.substr(p + 2, 4);
+                        char* endPtr = nullptr;
+                        unsigned long cp = std::strtoul(hex.c_str(), &endPtr, 16);
+                        if (endPtr == hex.c_str() + 4 && cp < 0x80) {
+                            val.push_back(static_cast<char>(cp));
+                        } else if (endPtr == hex.c_str() + 4 && cp < 0x800) {
+                            val.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+                            val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else if (endPtr == hex.c_str() + 4) {
+                            val.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+                            val.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        }
+                        p += 6;
+                    } else {
+                        val.push_back(next);
+                        p += 2;
+                    }
                 } else if (json[p] == '"') {
                     return val;
                 } else {
@@ -451,6 +563,33 @@ std::vector<OrgNodeSummary> parseNodeSummariesJson(const std::string& responseJs
     return list;
 }
 
+std::vector<OrgNodeSummary> parseGallerySummariesJson(const std::string& responseJson) {
+    std::vector<OrgNodeSummary> list;
+    auto sketchObjs = extractJsonArrayObjects(responseJson, "sketches");
+    for (const auto& obj : sketchObjs) {
+        std::string fileName  = extractJsonStringField(obj, "fileName");
+        std::string nodeId    = extractJsonStringField(obj, "nodeId");
+        std::string nodeTitle = extractJsonStringField(obj, "nodeTitle");
+        std::string orgFile   = extractJsonStringField(obj, "orgFile");
+        std::string mtime     = extractJsonStringField(obj, "modifiedTime");
+        if (nodeId == "null") nodeId.clear();
+        if (orgFile == "null") orgFile.clear();
+        if (mtime == "null") mtime.clear();
+        if (fileName.empty()) continue;
+
+        OrgNodeSummary s;
+        s.nodeId         = nodeId.empty() ? ("sketch:" + fileName) : nodeId;
+        s.filePath       = orgFile;
+        s.sketchFileName = fileName;
+        s.title          = nodeTitle.empty() ? fileName : (nodeTitle + " [" + fileName + "]");
+        s.agendaLabel    = mtime;
+        s.level          = 1;
+        s.sketchCount    = 1;
+        list.push_back(std::move(s));
+    }
+    return list;
+}
+
 bool parseGoldenFixtureFile(const std::string& filePath, GoldenFixtureData* outFixture) {
     if (!outFixture) return false;
     std::string content = readFileToString(filePath);
@@ -482,7 +621,9 @@ bool parseGoldenFixtureFile(const std::string& filePath, GoldenFixtureData* outF
 }
 
 WriteNotesSyncClient::WriteNotesSyncClient(const std::string& queueDir)
-    : m_queueDir(queueDir) {}
+    : m_queueDir(queueDir) {
+    loadKnownEtags();
+}
 
 WriteNotesSyncClient::~WriteNotesSyncClient() {
     disconnect();
@@ -527,6 +668,8 @@ void WriteNotesSyncClient::disconnect() {
 #endif
     m_sockFd        = -1;
     m_authenticated = false;
+    m_rxPreBuffer.clear();
+    m_rxPreOffset   = 0;
     m_pendingNotifications.clear();
 }
 
@@ -607,25 +750,78 @@ bool WriteNotesSyncClient::connectAndHandshake() {
     m_sockFd = fd;
     m_host   = connectedHost;
 
-    // RFC 6455 HTTP Upgrade Handshake
+    // Set SO_RCVTIMEO / SO_SNDTIMEO so blocking recv/send cannot hang forever on half-open TCP drops
+    struct timeval tv{};
+    tv.tv_sec  = 3;
+    tv.tv_usec = 0;
+    (void)setsockopt(m_sockFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(m_sockFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    // RFC 6455 HTTP Upgrade Handshake with random 16-byte Sec-WebSocket-Key
+    uint8_t rawKey[16] = {0};
+    fillRandomBytes(rawKey, sizeof(rawKey));
+    std::string wsKeyB64 = base64Encode(rawKey, sizeof(rawKey));
+
     std::ostringstream req;
     req << "GET " << m_path << " HTTP/1.1\r\n"
         << "Host: " << m_host << ":" << m_port << "\r\n"
         << "Upgrade: websocket\r\n"
         << "Connection: Upgrade\r\n"
-        << "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        << "Sec-WebSocket-Key: " << wsKeyB64 << "\r\n"
         << "Sec-WebSocket-Version: 13\r\n\r\n";
     std::string reqStr = req.str();
-    if (send(m_sockFd, reqStr.data(), reqStr.size(), 0) != static_cast<ssize_t>(reqStr.size())) {
+    size_t reqSent = 0;
+    while (reqSent < reqStr.size()) {
+        ssize_t sentN = send(m_sockFd, reqStr.data() + reqSent, reqStr.size() - reqSent, 0);
+        if (sentN <= 0) {
+            disconnect();
+            return false;
+        }
+        reqSent += static_cast<size_t>(sentN);
+    }
+
+    // Loop recv until end of HTTP headers (\r\n\r\n), preserving any coalesced WebSocket frames
+    std::string upgradeBuf;
+    upgradeBuf.reserve(512);
+    size_t hdrEndPos = std::string::npos;
+    while (upgradeBuf.size() < 16384) {
+        struct pollfd pfd{};
+        pfd.fd     = m_sockFd;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, 3000) <= 0) {
+            disconnect();
+            return false;
+        }
+        char chunk[512];
+        ssize_t n = recv(m_sockFd, chunk, sizeof(chunk), 0);
+        if (n <= 0) {
+            disconnect();
+            return false;
+        }
+        upgradeBuf.append(chunk, static_cast<size_t>(n));
+        hdrEndPos = upgradeBuf.find("\r\n\r\n");
+        if (hdrEndPos != std::string::npos) {
+            break;
+        }
+    }
+    if (hdrEndPos == std::string::npos) {
+        disconnect();
+        return false;
+    }
+    size_t firstLineEnd = upgradeBuf.find("\r\n");
+    std::string statusLine = upgradeBuf.substr(0, firstLineEnd);
+    if (statusLine.find(" 101") == std::string::npos) {
         disconnect();
         return false;
     }
 
-    char respBuf[1024] = {0};
-    ssize_t n = recv(m_sockFd, respBuf, sizeof(respBuf) - 1, 0);
-    if (n <= 0 || std::strstr(respBuf, "101") == nullptr) {
-        disconnect();
-        return false;
+    const size_t bodyStart = hdrEndPos + 4;
+    if (bodyStart < upgradeBuf.size()) {
+        m_rxPreBuffer.assign(
+            reinterpret_cast<const uint8_t*>(upgradeBuf.data() + bodyStart),
+            reinterpret_cast<const uint8_t*>(upgradeBuf.data() + upgradeBuf.size())
+        );
+        m_rxPreOffset = 0;
     }
 
     int helloId = m_nextRpcId++;
@@ -644,6 +840,44 @@ bool WriteNotesSyncClient::connectAndHandshake() {
     replayOfflineQueue();
     return true;
 #else
+    return false;
+#endif
+}
+
+bool WriteNotesSyncClient::readSocketBytesExact(uint8_t* dst, size_t len, int timeoutMs) {
+#if defined(__linux__) || defined(__APPLE__)
+    size_t got = 0;
+    if (m_rxPreOffset < m_rxPreBuffer.size()) {
+        const size_t avail = m_rxPreBuffer.size() - m_rxPreOffset;
+        const size_t take  = std::min(avail, len);
+        std::memcpy(dst, m_rxPreBuffer.data() + m_rxPreOffset, take);
+        m_rxPreOffset += take;
+        got += take;
+        if (m_rxPreOffset >= m_rxPreBuffer.size()) {
+            m_rxPreBuffer.clear();
+            m_rxPreOffset = 0;
+        }
+    }
+    while (got < len) {
+        if (m_sockFd < 0) return false;
+        struct pollfd pfd{};
+        pfd.fd     = m_sockFd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, timeoutMs);
+        if (pr <= 0) return false;
+        ssize_t n = recv(m_sockFd, dst + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+#else
+    (void)dst;
+    (void)len;
+    (void)timeoutMs;
     return false;
 #endif
 }
@@ -672,7 +906,8 @@ bool WriteNotesSyncClient::sendWebSocketTextFrame(const std::string& text) {
         }
     }
 
-    const uint8_t maskKey[4] = { 0x37, 0xFA, 0x21, 0x3D };
+    uint8_t maskKey[4] = {0};
+    fillRandomBytes(maskKey, sizeof(maskKey));
     frame.insert(frame.end(), maskKey, maskKey + 4);
     for (size_t i = 0; i < len; ++i) {
         frame.push_back(static_cast<uint8_t>(text[i]) ^ maskKey[i & 3]);
@@ -681,6 +916,7 @@ bool WriteNotesSyncClient::sendWebSocketTextFrame(const std::string& text) {
     size_t sent = 0;
     while (sent < frame.size()) {
         ssize_t n = send(m_sockFd, frame.data() + sent, frame.size() - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -695,36 +931,30 @@ bool WriteNotesSyncClient::receiveWebSocketTextFrame(std::string* outText, int t
 #if defined(__linux__) || defined(__APPLE__)
     if (m_sockFd < 0 || !outText) return false;
     while (m_sockFd >= 0) {
-        struct pollfd pfd{};
-        pfd.fd     = m_sockFd;
-        pfd.events = POLLIN;
-        if (poll(&pfd, 1, timeoutMs) <= 0) return false;
-
         uint8_t hdr[2] = {0};
-        if (recv(m_sockFd, hdr, 2, MSG_WAITALL) != 2) return false;
+        if (!readSocketBytesExact(hdr, 2, timeoutMs)) return false;
 
         uint8_t opcode = hdr[0] & 0x0F;
         bool masked = (hdr[1] & 0x80) != 0;
         uint64_t payloadLen = hdr[1] & 0x7F;
         if (payloadLen == 126) {
             uint8_t ext[2] = {0};
-            if (recv(m_sockFd, ext, 2, MSG_WAITALL) != 2) return false;
+            if (!readSocketBytesExact(ext, 2, 3000)) return false;
             payloadLen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
         } else if (payloadLen == 127) {
             uint8_t ext[8] = {0};
-            if (recv(m_sockFd, ext, 8, MSG_WAITALL) != 8) return false;
+            if (!readSocketBytesExact(ext, 8, 3000)) return false;
             payloadLen = 0;
             for (int i = 0; i < 8; ++i) payloadLen = (payloadLen << 8) | ext[i];
         }
 
         uint8_t maskKey[4] = {0};
-        if (masked && recv(m_sockFd, maskKey, 4, MSG_WAITALL) != 4) return false;
+        if (masked && !readSocketBytesExact(maskKey, 4, 3000)) return false;
 
         if (payloadLen > 32 * 1024 * 1024) return false;
         std::string buf(static_cast<size_t>(payloadLen), '\0');
         if (payloadLen > 0) {
-            if (recv(m_sockFd, buf.data(), static_cast<size_t>(payloadLen), MSG_WAITALL) !=
-                static_cast<ssize_t>(payloadLen)) {
+            if (!readSocketBytesExact(reinterpret_cast<uint8_t*>(buf.data()), static_cast<size_t>(payloadLen), 3000)) {
                 return false;
             }
             if (masked) {
@@ -739,9 +969,25 @@ bool WriteNotesSyncClient::receiveWebSocketTextFrame(std::string* outText, int t
             disconnect();
             return false;
         } else if (opcode == 0x9) {
-            // Ping -> send masked Pong
-            uint8_t pongFrame[6] = { 0x8A, 0x80, 0x37, 0xFA, 0x21, 0x3D };
-            (void)send(m_sockFd, pongFrame, sizeof(pongFrame), 0);
+            // Ping -> echo Ping payload in masked Pong (0x8A) per RFC 6455 section 5.5.3
+            const size_t pongLen = std::min<size_t>(buf.size(), 125);
+            uint8_t pongMask[4] = {0};
+            fillRandomBytes(pongMask, sizeof(pongMask));
+            std::vector<uint8_t> pongFrame;
+            pongFrame.reserve(6 + pongLen);
+            pongFrame.push_back(0x8A);
+            pongFrame.push_back(static_cast<uint8_t>(0x80 | pongLen));
+            pongFrame.insert(pongFrame.end(), pongMask, pongMask + 4);
+            for (size_t i = 0; i < pongLen; ++i) {
+                pongFrame.push_back(static_cast<uint8_t>(buf[i]) ^ pongMask[i & 3]);
+            }
+            size_t sent = 0;
+            while (sent < pongFrame.size() && m_sockFd >= 0) {
+                ssize_t n = send(m_sockFd, pongFrame.data() + sent, pongFrame.size() - sent, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                sent += static_cast<size_t>(n);
+            }
             continue;
         } else if (opcode == 0xA) {
             // Pong
@@ -766,14 +1012,14 @@ bool WriteNotesSyncClient::sendRpcRequest(
     int timeoutMs
 ) {
     if (!sendWebSocketTextFrame(requestJson)) return false;
-    for (int attempts = 0; attempts < 16; ++attempts) {
+    for (int attempts = 0; attempts < 32; ++attempts) {
         std::string frame;
         if (!receiveWebSocketTextFrame(&frame, timeoutMs)) {
             return false;
         }
         int frameId = extractJsonIntField(frame, "id", -1);
         std::string method = extractJsonStringField(frame, "method");
-        if (frameId == id || (frameId > 0 && method.empty())) {
+        if (frameId == id && method.empty()) {
             if (outResponseJson) *outResponseJson = std::move(frame);
             return true;
         }
@@ -797,6 +1043,18 @@ bool WriteNotesSyncClient::fetchNodeList(
         return false;
     }
     *outNodes = parseNodeSummariesJson(resp);
+    return true;
+}
+
+bool WriteNotesSyncClient::fetchGalleryList(std::vector<OrgNodeSummary>* outNodes) {
+    if (!isConnected() || !outNodes) return false;
+    int rpcId = m_nextRpcId++;
+    std::string req = buildListGalleryJson(rpcId, /*omitBytes=*/true);
+    std::string resp;
+    if (!sendRpcRequest(rpcId, req, &resp, 3000) || resp.find("\"error\"") != std::string::npos) {
+        return false;
+    }
+    *outNodes = parseGallerySummariesJson(resp);
     return true;
 }
 
@@ -890,6 +1148,35 @@ std::string WriteNotesSyncClient::queueFilePath() const {
     return m_queueDir + "/offline_commits.jsonl";
 }
 
+std::string WriteNotesSyncClient::etagsFilePath() const {
+    return m_queueDir + "/known_etags.jsonl";
+}
+
+void WriteNotesSyncClient::loadKnownEtags() {
+    m_knownEtags.clear();
+    std::ifstream ifs(etagsFilePath());
+    if (!ifs) return;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty()) continue;
+        std::string fn   = extractJsonStringField(line, "fileName");
+        std::string etag = extractJsonStringField(line, "etag");
+        if (!fn.empty() && !etag.empty()) {
+            m_knownEtags[fn] = etag;
+        }
+    }
+}
+
+bool WriteNotesSyncClient::saveKnownEtags() const {
+    if (m_queueDir.empty() || !ensureDirectoryExists(m_queueDir)) return false;
+    std::ostringstream oss;
+    for (const auto& kv : m_knownEtags) {
+        oss << "{\"fileName\":\"" << jsonEscape(kv.first)
+            << "\",\"etag\":\"" << jsonEscape(kv.second) << "\"}\n";
+    }
+    return writeFileAtomically(etagsFilePath(), oss.str());
+}
+
 std::vector<InkCommitPayload> WriteNotesSyncClient::readQueuedCommits() const {
     std::vector<InkCommitPayload> items;
     std::ifstream ifs(queueFilePath());
@@ -915,13 +1202,12 @@ std::vector<InkCommitPayload> WriteNotesSyncClient::readQueuedCommits() const {
 
 bool WriteNotesSyncClient::saveQueuedCommits(const std::vector<InkCommitPayload>& items) const {
     if (!ensureDirectoryExists(m_queueDir)) return false;
-    std::ofstream ofs(queueFilePath(), std::ios::out | std::ios::trunc);
-    if (!ofs) return false;
+    std::ostringstream oss;
     int id = 1;
     for (const auto& item : items) {
-        ofs << buildInkCommitJson(id++, item) << "\n";
+        oss << buildInkCommitJson(id++, item) << "\n";
     }
-    return true;
+    return writeFileAtomically(queueFilePath(), oss.str());
 }
 
 bool WriteNotesSyncClient::commitOrEnqueueInk(const InkCommitPayload& payload) {
@@ -935,19 +1221,27 @@ bool WriteNotesSyncClient::commitOrEnqueueInk(const InkCommitPayload& payload) {
         std::string msg = buildInkCommitJson(rpcId, effective);
         std::string resp;
         if (sendRpcRequest(rpcId, msg, &resp, 3000)) {
-            if (resp.find("\"conflict\":true") != std::string::npos ||
-                resp.find("\"conflict\": true") != std::string::npos) {
-                recordConflict(effective.fileName);
-            } else {
-                clearConflict(effective.fileName);
+            if (resp.find("\"error\"") == std::string::npos) {
+                if (resp.find("\"conflict\":true") != std::string::npos ||
+                    resp.find("\"conflict\": true") != std::string::npos) {
+                    recordConflict(effective.fileName);
+                } else {
+                    clearConflict(effective.fileName);
+                }
+                std::string newEtag = extractJsonStringField(resp, "etag");
+                if (!newEtag.empty() && newEtag != "null") {
+                    setKnownEtagForFile(effective.fileName, newEtag);
+                }
+                return true;
             }
-            std::string newEtag = extractJsonStringField(resp, "etag");
-            if (!newEtag.empty() && newEtag != "null") {
-                setKnownEtagForFile(effective.fileName, newEtag);
-            }
-            return true;
+            std::fprintf(
+                stderr,
+                "[org-writenotes-kindle] Warning: ink.commit RPC returned error for %s, retaining in offline queue\n",
+                effective.fileName.c_str()
+            );
+        } else {
+            disconnect();
         }
-        disconnect();
     }
 
     // Deduplicate existing queued entry for the same (nodeId, fileName) and append latest
@@ -969,19 +1263,34 @@ int WriteNotesSyncClient::replayOfflineQueue() {
     std::vector<InkCommitPayload> remaining;
     int sentCount = 0;
     for (const auto& item : queued) {
-        // Drop legacy offline placeholder node commits so we never push fake inbox.org to Emacs
-        if (item.nodeId == "file:inbox.org::#scribe-quick-note" ||
-            item.fileName == "scribe-note.svgz") {
+        if (item.nodeId == "file:inbox.org::#scribe-quick-note") {
+            std::fprintf(
+                stderr,
+                "[org-writenotes-kindle] Warning: keeping unlinked quick-note sketch '%s' (%s) in offline queue\n",
+                item.fileName.c_str(),
+                item.nodeId.c_str()
+            );
+            remaining.push_back(item);
             continue;
         }
         InkCommitPayload effective = item;
         if (effective.baseEtag == "initial") {
             effective.baseEtag.clear();
         }
+        if (effective.baseEtag.empty()) {
+            effective.baseEtag = knownEtagForFile(effective.fileName);
+        }
+        if (effective.fileName == "scribe-note.svgz") {
+            std::fprintf(
+                stderr,
+                "[org-writenotes-kindle] Warning: replaying offline sketch with fallback name 'scribe-note.svgz' for %s\n",
+                effective.nodeId.c_str()
+            );
+        }
         int rpcId = m_nextRpcId++;
         std::string msg = buildInkCommitJson(rpcId, effective);
         std::string resp;
-        if (sendRpcRequest(rpcId, msg, &resp, 3000)) {
+        if (sendRpcRequest(rpcId, msg, &resp, 3000) && resp.find("\"error\"") == std::string::npos) {
             if (resp.find("\"conflict\":true") != std::string::npos ||
                 resp.find("\"conflict\": true") != std::string::npos) {
                 recordConflict(effective.fileName);
@@ -994,6 +1303,13 @@ int WriteNotesSyncClient::replayOfflineQueue() {
             }
             ++sentCount;
             continue;
+        }
+        if (!resp.empty() && resp.find("\"error\"") != std::string::npos) {
+            std::fprintf(
+                stderr,
+                "[org-writenotes-kindle] Warning: server error replaying '%s', keeping in offline queue\n",
+                effective.fileName.c_str()
+            );
         }
         remaining.push_back(item);
     }
@@ -1030,6 +1346,7 @@ std::string WriteNotesSyncClient::knownEtagForFile(const std::string& fileName) 
 void WriteNotesSyncClient::setKnownEtagForFile(const std::string& fileName, const std::string& etag) {
     if (!fileName.empty() && !etag.empty()) {
         m_knownEtags[fileName] = etag;
+        saveKnownEtags();
     }
 }
 

@@ -67,7 +67,6 @@ dependencies {
 compose.desktop {
     application {
         mainClass = "com.orgwritenotes.LinuxMainKt"
-        jvmArgs += listOf("-Djava.library.path=${nativeBuildDir.absolutePath}")
 
         nativeDistributions {
             targetFormats(TargetFormat.Deb, TargetFormat.AppImage)

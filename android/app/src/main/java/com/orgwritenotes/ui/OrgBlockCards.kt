@@ -36,6 +36,7 @@ import com.orgwritenotes.ink.WritePenTip
 import com.orgwritenotes.ink.WriteSelectionState
 import com.orgwritenotes.model.*
 import com.orgwritenotes.sync.EmacsSyncClient
+import kotlinx.coroutines.delay
 
 // Cards for the Org AST blocks of a node: checklists, src blocks, tables, ink canvases, paragraphs.
 
@@ -49,6 +50,8 @@ internal fun ChecklistBlockCard(
     onInsertSketchAfterItem: (ChecklistItem) -> Unit,
     onInsertSketchAfterBlock: () -> Unit,
     onInsertSketchBeforeBlock: () -> Unit,
+    onInsertParagraphAfterBlock: (() -> Unit)? = null,
+    onInsertChecklistAfterBlock: (() -> Unit)? = null,
     onAddItem: (String) -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
@@ -241,7 +244,9 @@ internal fun ChecklistBlockCard(
             belowLabel = "＋ Add Sketch Below",
             aboveLabel = "＋ Add Sketch Above",
             onInsertBelow = onInsertSketchAfterBlock,
-            onInsertAbove = onInsertSketchBeforeBlock
+            onInsertAbove = onInsertSketchBeforeBlock,
+            onInsertParagraphBelow = onInsertParagraphAfterBlock,
+            onInsertChecklistBelow = onInsertChecklistAfterBlock
         )
     }
 
@@ -283,13 +288,30 @@ internal fun CodeBlockCard(
     block: OrgBlock.CodeBlock,
     onExecute: () -> Unit,
     onInsertSketchAfterBlock: () -> Unit,
-    onInsertSketchBeforeBlock: () -> Unit
+    onInsertSketchBeforeBlock: () -> Unit,
+    onInsertParagraphAfterBlock: (() -> Unit)? = null,
+    onInsertChecklistAfterBlock: (() -> Unit)? = null
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
     val context = LocalContext.current
     var showMenu by remember(block.blockId) { mutableStateOf(false) }
     var menuOffset by remember(block.blockId) { mutableStateOf(DpOffset.Zero) }
+    var isRunning by remember(block.blockId) { mutableStateOf(false) }
+    var lastObservedResults by remember(block.blockId) { mutableStateOf(block.results) }
     val density = LocalDensity.current
+
+    LaunchedEffect(block.results) {
+        if (block.results != lastObservedResults) {
+            lastObservedResults = block.results
+            isRunning = false
+        }
+    }
+    LaunchedEffect(isRunning) {
+        if (isRunning) {
+            delay(12_000L)
+            isRunning = false
+        }
+    }
 
     Box {
         Column(
@@ -336,15 +358,20 @@ internal fun CodeBlockCard(
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                     Text(
-                        text = "▶ Run Babel",
-                        color = if (isEInk) Color.Black else Color(0xFF22C55E),
+                        text = if (isRunning) "⏳ Running / Confirm in Emacs…" else "▶ Run Babel",
+                        color = if (isEInk) Color.Black else (if (isRunning) Color(0xFFFBBF24) else Color(0xFF22C55E)),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
-                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF064E3B))
+                            .background(if (isEInk) Color(0xFFF1F5F9) else (if (isRunning) Color(0xFF451A03) else Color(0xFF064E3B)))
                             .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(4.dp)) else Modifier)
-                            .clickable { onExecute() }
+                            .clickable(enabled = !isRunning) {
+                                if (!isRunning) {
+                                    isRunning = true
+                                    onExecute()
+                                }
+                            }
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
@@ -395,7 +422,9 @@ internal fun CodeBlockCard(
             belowLabel = "＋ Add Sketch Below Code",
             aboveLabel = "＋ Add Sketch Above Code",
             onInsertBelow = onInsertSketchAfterBlock,
-            onInsertAbove = onInsertSketchBeforeBlock
+            onInsertAbove = onInsertSketchBeforeBlock,
+            onInsertParagraphBelow = onInsertParagraphAfterBlock,
+            onInsertChecklistBelow = onInsertChecklistAfterBlock
         )
     }
 }
@@ -405,7 +434,9 @@ internal fun TableBlockCard(
     block: OrgBlock.TableBlock,
     onUpdateCell: (rowIndex: Int, colIndex: Int, value: String) -> Unit,
     onInsertSketchAfterBlock: () -> Unit,
-    onInsertSketchBeforeBlock: () -> Unit
+    onInsertSketchBeforeBlock: () -> Unit,
+    onInsertParagraphAfterBlock: (() -> Unit)? = null,
+    onInsertChecklistAfterBlock: (() -> Unit)? = null
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
     var editingCell by remember(block.blockId) { mutableStateOf<Triple<Int, Int, String>?>(null) }
@@ -471,7 +502,9 @@ internal fun TableBlockCard(
             belowLabel = "＋ Add Sketch Below Table",
             aboveLabel = "＋ Add Sketch Above Table",
             onInsertBelow = onInsertSketchAfterBlock,
-            onInsertAbove = onInsertSketchBeforeBlock
+            onInsertAbove = onInsertSketchBeforeBlock,
+            onInsertParagraphBelow = onInsertParagraphAfterBlock,
+            onInsertChecklistBelow = onInsertChecklistAfterBlock
         )
     }
 
@@ -538,10 +571,13 @@ internal fun InkCanvasBlockCard(
     ) -> Unit,
     onZoomIntoDrawing: () -> Unit,
     onInsertSketchAfterBlock: () -> Unit,
-    onInsertSketchBeforeBlock: () -> Unit
+    onInsertSketchBeforeBlock: () -> Unit,
+    onInsertParagraphAfterBlock: (() -> Unit)? = null,
+    onInsertChecklistAfterBlock: (() -> Unit)? = null
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
-    var canvasHeightPx by remember(block.blockId) { mutableStateOf(block.height) }
+    var canvasWidthPx by remember(block.blockId) { mutableStateOf(block.width.coerceAtLeast(100)) }
+    var canvasHeightPx by remember(block.blockId) { mutableStateOf(block.height.coerceAtLeast(100)) }
     var dragResizeDeltaPx by remember(block.blockId) { mutableStateOf(0) }
     var canvasViewRef by remember(block.blockId) { mutableStateOf<WriteCanvasBlockView?>(null) }
     var lastLoadedSvgzBase64 by remember(block.blockId) { mutableStateOf(block.svgzBase64) }
@@ -563,7 +599,6 @@ internal fun InkCanvasBlockCard(
     val latestOnUnregisterView by rememberUpdatedState(onUnregisterView)
 
     val density = LocalDensity.current
-    val heightDp = with(density) { canvasHeightPx.toDp() }
 
     val borderColor = if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF334155))
     val borderWidth = if (isActiveDrawing) 1.5.dp else 1.dp
@@ -576,183 +611,199 @@ internal fun InkCanvasBlockCard(
                 .border(borderWidth, borderColor, RoundedCornerShape(10.dp))
                 .background(if (isEInk) Color.White else Color(0xFF0F172A))
         ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(heightDp)
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth()
         ) {
-            // Embedded Stylus Labs Write C++ Canvas View
-            key(block.blockId, block.fileName) {
-                AndroidView(
-                    factory = { ctx ->
-                        WriteCanvasBlockView(
-                            context = ctx,
-                            initialWidth = block.width,
-                            initialHeight = canvasHeightPx,
-                            xRuling = block.xRuling,
-                            yRuling = block.yRuling,
-                            isZoomedMode = false,
-                            onCanvasActivated = {
-                                canvasViewRef?.let { latestOnActivateDrawing(it) }
-                            },
-                            onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
-                                latestSyncClient.streamStrokeAndScheduleCommit(
-                                    nodeId = latestNodeId,
-                                    fileName = latestFileName,
-                                    pathXml = pathXml,
-                                    canvasWidth = w,
-                                    canvasHeight = h,
-                                    exportSvgzBase64Provider = exportSvgzBase64
-                                )
-                            },
-                            onHeightExpanded = { newHeight ->
-                                canvasHeightPx = newHeight
-                            },
-                            onSelectionChanged = { sel ->
-                                localSelection = sel
-                                canvasViewRef?.let { view ->
-                                    latestOnActiveStateUpdated(
-                                        view.canUndoNow(),
-                                        view.canRedoNow(),
-                                        view.queryPageSetupState(),
-                                        sel
-                                    )
-                                }
-                            },
-                            onViewportChanged = { _, undoAvail, redoAvail, setup ->
-                                latestOnActiveStateUpdated(undoAvail, redoAvail, setup, localSelection)
-                            },
-                            onFlushPendingChanges = { w, h, b64 ->
-                                latestSyncClient.flushPendingInkCommit(
-                                    nodeId = latestNodeId,
-                                    fileName = latestFileName,
-                                    canvasWidth = w,
-                                    canvasHeight = h,
-                                    svgzBase64 = b64
-                                )
-                            },
-                            onLaserPoint = { lx, ly ->
-                                latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
-                            }
-                        ).apply {
-                            setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                            loadFromBase64Svgz(block.svgzBase64)
-                            lastLoadedSvgzBase64 = block.svgzBase64
-                            configureTool(
-                                activeMode,
-                                selectedColor,
-                                selectedWidth,
-                                selectedPenTip,
-                                pressureEnabled,
-                                snapToGrid,
-                                lineDrawing,
-                                chiselAngle
-                            )
-                            canvasViewRef = this
-                            latestOnRegisterView(this)
-                        }
-                    },
-                    update = { view ->
-                        latestOnRegisterView(view)
-                        view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                        if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
-                            lastLoadedSvgzBase64 = block.svgzBase64
-                            if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
-                                view.loadFromBase64Svgz(block.svgzBase64)
-                            }
-                        }
-                        if (view.canvasHeightPx != canvasHeightPx) {
-                            canvasHeightPx = view.canvasHeightPx
-                        }
-                    },
-                    onRelease = { view -> latestOnUnregisterView(view) },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-
-            // Subtle corner badge on the paper sheet (shows active indicator + 1-tap full-screen zoom)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            val aspectRatio = canvasHeightPx.toFloat() / canvasWidthPx.coerceAtLeast(1).toFloat()
+            val fittedHeightDp = (maxWidth * aspectRatio).coerceAtLeast(80.dp)
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (isEInk) Color.White else (if (isActiveDrawing) Color(0xCC0F172A) else Color(0x991E293B)))
-                    .border(
-                        1.dp,
-                        if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF475569)),
-                        RoundedCornerShape(6.dp)
+                    .fillMaxWidth()
+                    .height(fittedHeightDp)
+            ) {
+                // Embedded Stylus Labs Write C++ Canvas View
+                key(block.blockId, block.fileName) {
+                    AndroidView(
+                        factory = { ctx ->
+                            WriteCanvasBlockView(
+                                context = ctx,
+                                initialWidth = canvasWidthPx,
+                                initialHeight = canvasHeightPx,
+                                xRuling = block.xRuling,
+                                yRuling = block.yRuling,
+                                isZoomedMode = false,
+                                onCanvasActivated = {
+                                    canvasViewRef?.let { latestOnActivateDrawing(it) }
+                                },
+                                onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
+                                    com.orgwritenotes.ink.AudioSketchRecorder.noteStroke(latestFileName)
+                                    latestSyncClient.streamStrokeAndScheduleCommit(
+                                        nodeId = latestNodeId,
+                                        fileName = latestFileName,
+                                        pathXml = pathXml,
+                                        canvasWidth = w,
+                                        canvasHeight = h,
+                                        exportSvgzBase64Provider = exportSvgzBase64
+                                    )
+                                },
+                                onHeightExpanded = { newHeight ->
+                                    canvasHeightPx = newHeight.coerceAtLeast(100)
+                                },
+                                onSelectionChanged = { sel ->
+                                    localSelection = sel
+                                    canvasViewRef?.let { view ->
+                                        latestOnActiveStateUpdated(
+                                            view.canUndoNow(),
+                                            view.canRedoNow(),
+                                            view.queryPageSetupState(),
+                                            sel
+                                        )
+                                    }
+                                },
+                                onViewportChanged = { _, undoAvail, redoAvail, setup ->
+                                    if (setup.width > 0 && setup.width != canvasWidthPx) {
+                                        canvasWidthPx = setup.width
+                                    }
+                                    if (setup.height > 0 && setup.height != canvasHeightPx) {
+                                        canvasHeightPx = setup.height
+                                    }
+                                    latestOnActiveStateUpdated(undoAvail, redoAvail, setup, localSelection)
+                                },
+                                onFlushPendingChanges = { w, h, b64 ->
+                                    latestSyncClient.flushPendingInkCommit(
+                                        nodeId = latestNodeId,
+                                        fileName = latestFileName,
+                                        canvasWidth = w,
+                                        canvasHeight = h,
+                                        svgzBase64 = b64
+                                    )
+                                },
+                                onLaserPoint = { lx, ly ->
+                                    latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
+                                }
+                            ).apply {
+                                setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                                loadFromBase64Svgz(block.svgzBase64)
+                                lastLoadedSvgzBase64 = block.svgzBase64
+                                configureTool(
+                                    activeMode,
+                                    selectedColor,
+                                    selectedWidth,
+                                    selectedPenTip,
+                                    pressureEnabled,
+                                    snapToGrid,
+                                    lineDrawing,
+                                    chiselAngle
+                                )
+                                canvasViewRef = this
+                                latestOnRegisterView(this)
+                            }
+                        },
+                        update = { view ->
+                            latestOnRegisterView(view)
+                            view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                            if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
+                                lastLoadedSvgzBase64 = block.svgzBase64
+                                if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
+                                    view.loadFromBase64Svgz(block.svgzBase64)
+                                }
+                            }
+                            if (view.canvasWidthPx > 0 && view.canvasWidthPx != canvasWidthPx) {
+                                canvasWidthPx = view.canvasWidthPx
+                            }
+                            if (view.canvasHeightPx > 0 && view.canvasHeightPx != canvasHeightPx) {
+                                canvasHeightPx = view.canvasHeightPx
+                            }
+                        },
+                        onRelease = { view -> latestOnUnregisterView(view) },
+                        modifier = Modifier.fillMaxSize()
                     )
-                    .pointerInput(block.blockId) {
-                        detectTapGestures(
-                            onTap = {
+                }
+
+                // Subtle corner badge on the paper sheet (shows active indicator + 1-tap full-screen zoom)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (isEInk) Color.White else (if (isActiveDrawing) Color(0xCC0F172A) else Color(0x991E293B)))
+                        .border(
+                            1.dp,
+                            if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF475569)),
+                            RoundedCornerShape(6.dp)
+                        )
+                        .pointerInput(block.blockId) {
+                            detectTapGestures(
+                                onTap = {
+                                    canvasViewRef?.let { onActivateDrawing(it) }
+                                },
+                                onLongPress = { offset ->
+                                    menuOffset = DpOffset(with(density) { offset.x.toDp() }, with(density) { offset.y.toDp() })
+                                    showMenu = true
+                                }
+                            )
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    if (isActiveDrawing) {
+                        Text(
+                            text = "●",
+                            color = if (isEInk) Color.Black else Color(0xFF38BDF8),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
                                 canvasViewRef?.let { onActivateDrawing(it) }
-                            },
-                            onLongPress = { offset ->
-                                menuOffset = DpOffset(with(density) { offset.x.toDp() }, with(density) { offset.y.toDp() })
-                                showMenu = true
                             }
                         )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(12.dp)
+                                .background(if (isEInk) Color.Black else Color(0xFF475569))
+                        )
                     }
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                if (isActiveDrawing) {
-                    Text(
-                        text = "●",
-                        color = if (isEInk) Color.Black else Color(0xFF38BDF8),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable {
-                            canvasViewRef?.let { onActivateDrawing(it) }
-                        }
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable {
+                                onZoomIntoDrawing()
+                            }
+                            .padding(horizontal = 2.dp)
+                    ) {
+                        WriteSvgIcon(asset = WriteIconAsset.FULLSCREEN, tint = if (isEInk) Color.Black else Color.White, size = 12.dp)
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "Zoom",
+                            color = if (isEInk) Color.Black else Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .width(1.dp)
                             .height(12.dp)
                             .background(if (isEInk) Color.Black else Color(0xFF475569))
                     )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable {
-                            onZoomIntoDrawing()
-                        }
-                        .padding(horizontal = 2.dp)
-                ) {
-                    WriteSvgIcon(asset = WriteIconAsset.FULLSCREEN, tint = if (isEInk) Color.Black else Color.White, size = 12.dp)
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text(
-                        text = "Zoom",
-                        color = if (isEInk) Color.Black else Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(12.dp)
-                        .background(if (isEInk) Color.Black else Color(0xFF475569))
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { showDeleteConfirmDialog = true }
-                        .padding(horizontal = 2.dp)
-                ) {
-                    WriteSvgIcon(asset = WriteIconAsset.DELETE, tint = if (isEInk) Color.Black else Color(0xFFF87171), size = 12.dp)
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text(
-                        text = "Delete",
-                        color = if (isEInk) Color.Black else Color(0xFFF87171),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { showDeleteConfirmDialog = true }
+                            .padding(horizontal = 2.dp)
+                    ) {
+                        WriteSvgIcon(asset = WriteIconAsset.DELETE, tint = if (isEInk) Color.Black else Color(0xFFF87171), size = 12.dp)
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "Delete",
+                            color = if (isEInk) Color.Black else Color(0xFFF87171),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -768,7 +819,9 @@ internal fun InkCanvasBlockCard(
                     detectVerticalDragGestures(
                         onVerticalDrag = { change, dragAmount ->
                             change.consume()
-                            val nextDelta = dragResizeDeltaPx + dragAmount.toInt()
+                            val viewW = canvasViewRef?.width?.takeIf { it > 0 } ?: canvasWidthPx
+                            val scaleToCanvas = canvasWidthPx.toFloat() / viewW.coerceAtLeast(1).toFloat()
+                            val nextDelta = dragResizeDeltaPx + (dragAmount * scaleToCanvas).toInt()
                             val clampedTarget = (canvasHeightPx + nextDelta).coerceIn(300, 6000)
                             dragResizeDeltaPx = clampedTarget - canvasHeightPx
                         },
@@ -815,6 +868,8 @@ internal fun InkCanvasBlockCard(
         aboveLabel = "＋ Add Sketch Above",
         onInsertBelow = onInsertSketchAfterBlock,
         onInsertAbove = onInsertSketchBeforeBlock,
+        onInsertParagraphBelow = onInsertParagraphAfterBlock,
+        onInsertChecklistBelow = onInsertChecklistAfterBlock,
         onDelete = { showDeleteConfirmDialog = true }
     )
 
@@ -864,7 +919,9 @@ internal fun ParagraphBlockCard(
     onUpdateParagraph: (String) -> Unit,
     onInsertSketchAtSplit: (String, String) -> Unit,
     onInsertSketchAfterBlock: () -> Unit,
-    onInsertSketchBeforeBlock: () -> Unit
+    onInsertSketchBeforeBlock: () -> Unit,
+    onInsertParagraphAfterBlock: (() -> Unit)? = null,
+    onInsertChecklistAfterBlock: (() -> Unit)? = null
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
     var isEditing by remember(block.blockId) { mutableStateOf(false) }
@@ -872,13 +929,24 @@ internal fun ParagraphBlockCard(
     var menuOffset by remember(block.blockId) { mutableStateOf(DpOffset.Zero) }
     val density = LocalDensity.current
 
-    var textFieldValue by remember(block.blockId, block.text) {
+    var textFieldValue by remember(block.blockId) {
         mutableStateOf(
             TextFieldValue(
                 text = block.text,
                 selection = TextRange(block.text.length)
             )
         )
+    }
+
+    // Protect mid-edit typing while isEditing == true so background emacs.nodeModified updates
+    // on sibling blocks never wipe unsaved typing!
+    LaunchedEffect(block.text, isEditing) {
+        if (!isEditing && textFieldValue.text != block.text) {
+            textFieldValue = TextFieldValue(
+                text = block.text,
+                selection = TextRange(block.text.length)
+            )
+        }
     }
 
     Box {
@@ -981,7 +1049,9 @@ internal fun ParagraphBlockCard(
             belowLabel = "＋ Add Sketch Below",
             aboveLabel = "＋ Add Sketch Above",
             onInsertBelow = onInsertSketchAfterBlock,
-            onInsertAbove = onInsertSketchBeforeBlock
+            onInsertAbove = onInsertSketchBeforeBlock,
+            onInsertParagraphBelow = onInsertParagraphAfterBlock,
+            onInsertChecklistBelow = onInsertChecklistAfterBlock
         )
     }
 }

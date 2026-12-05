@@ -83,6 +83,7 @@ internal fun RadialPenMenuHost(
     selectedPenTip: WritePenTip,
     lastEraserMode: StylusToolMode,
     lastSelectMode: StylusToolMode,
+    customPensOverride: List<SavedWritePenPreset>? = null,
     onSelectToolMode: (StylusToolMode, Int, Float, WritePenTip, StylusToolMode?, StylusToolMode?, StylusToolMode?) -> Unit
 ) {
     val request = RadialMenuBus.request ?: return
@@ -96,8 +97,8 @@ internal fun RadialPenMenuHost(
         onDispose { source.radialMenuOpen = false }
     }
 
-    val customPens = remember { WritePenPresetStorage.loadCustomPens(context) }
-    val favorites = (WRITE_SAVED_PENS + customPens).take(6)
+    val customPens = customPensOverride ?: remember { WritePenPresetStorage.loadCustomPens(context) }
+    val favorites = (customPens + WRITE_SAVED_PENS).take(6)
 
     fun select(mode: StylusToolMode, color: Int = selectedColor, width: Float = selectedWidth, tip: WritePenTip = selectedPenTip) {
         onSelectToolMode(mode, color, width, tip, null, null, null)

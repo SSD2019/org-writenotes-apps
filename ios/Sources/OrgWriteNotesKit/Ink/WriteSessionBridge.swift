@@ -156,17 +156,36 @@ public final class WriteSessionBridge: @unchecked Sendable {
     public func exportSvgzData() -> Data {
         lock.lock()
         defer { lock.unlock() }
-        let needed = Int(wn_session_export_svgz(handle, nil, 0))
-        guard needed > 0 else { return Data() }
-        var out = Data(count: needed)
-        let written = out.withUnsafeMutableBytes { rawPtr -> Int32 in
+        // Allocate an initial 256 KB buffer so common sketches export in a single pass without compressing twice.
+        let initialCap = 256 * 1024
+        var out = Data(count: initialCap)
+        let firstLen = out.withUnsafeMutableBytes { rawPtr -> Int32 in
             guard let base = rawPtr.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return 0
             }
-            return wn_session_export_svgz(handle, base, Int32(needed))
+            return wn_session_export_svgz(handle, base, Int32(initialCap))
+        }
+        guard firstLen > 0 else { return Data() }
+        if Int(firstLen) <= initialCap {
+            return out.prefix(Int(firstLen))
+        }
+        // Sketch exceeds 256 KB: allocate exact required capacity and export.
+        let exactCap = Int(firstLen)
+        var largeOut = Data(count: exactCap)
+        let written = largeOut.withUnsafeMutableBytes { rawPtr -> Int32 in
+            guard let base = rawPtr.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return 0
+            }
+            return wn_session_export_svgz(handle, base, Int32(exactCap))
         }
         guard written > 0 else { return Data() }
-        return out.prefix(Int(written))
+        return largeOut.prefix(Int(written))
+    }
+
+    public func cancelStroke() {
+        lock.lock()
+        defer { lock.unlock() }
+        wn_session_cancel_stroke(handle)
     }
 
     // MARK: - Pen & Stroke Lifecycle (240Hz Coalesced & Roll Angle Support)

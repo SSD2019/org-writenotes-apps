@@ -62,10 +62,20 @@ int main() {
     std::vector<uint8_t> rgba(400 * 300 * 4, 0);
     assert(wn_session_render_rgba(handle2, rgba.data(), 400, 300, 0.0f, 0.0f));
 
-    printf("[5/5] Testing undo/redo & cleanup...\n");
+    printf("[5/5] Testing undo/redo, cancelStroke, free-erase undo & tile render...\n");
     assert(wn_session_undo(handle, newDims2));
     assert(wn_session_can_redo(handle));
     assert(wn_session_redo(handle, newDims2));
+
+    // Verify wn_session_cancel_stroke discards active stroke cleanly
+    int countBeforeCancel = wn_session_stroke_count(handle);
+    wn_session_begin_stroke(handle, 300.0f, 300.0f, 0.5f, 0.2f, 0.1f, 50.0);
+    wn_session_cancel_stroke(handle);
+    assert(wn_session_stroke_count(handle) == countBeforeCancel);
+
+    // Verify wn_session_render_tile_scaled_rgba at origin (0, 0)
+    std::vector<uint8_t> tileRgba(256 * 256 * 4, 0);
+    assert(wn_session_render_tile_scaled_rgba(handle2, tileRgba.data(), 256, 256, 0.0f, 0.0f, 1.5f));
 
     wn_session_destroy(handle2);
     wn_session_destroy(handle);

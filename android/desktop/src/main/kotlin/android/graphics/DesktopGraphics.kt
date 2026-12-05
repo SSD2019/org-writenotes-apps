@@ -60,24 +60,68 @@ object Color {
     @JvmStatic
     fun blue(color: Int): Int = color and 0xFF
 
+    private val namedColors = mapOf(
+        "black" to BLACK,
+        "darkgray" to DARK_GRAY,
+        "darkgrey" to DARK_GRAY,
+        "gray" to GRAY,
+        "grey" to GRAY,
+        "lightgray" to LIGHT_GRAY,
+        "lightgrey" to LIGHT_GRAY,
+        "white" to WHITE,
+        "red" to RED,
+        "green" to GREEN,
+        "blue" to BLUE,
+        "yellow" to YELLOW,
+        "cyan" to CYAN,
+        "aqua" to CYAN,
+        "magenta" to MAGENTA,
+        "fuchsia" to MAGENTA,
+        "transparent" to TRANSPARENT,
+        "maroon" to 0xFF800000.toInt(),
+        "navy" to 0xFF000080.toInt(),
+        "olive" to 0xFF808000.toInt(),
+        "purple" to 0xFF800080.toInt(),
+        "silver" to 0xFFC0C0C0.toInt(),
+        "teal" to 0xFF008080.toInt()
+    )
+
     @JvmStatic
     fun parseColor(colorString: String): Int {
-        val s = colorString.trim()
-        if (s.startsWith("#")) {
-            val hex = s.substring(1)
+        if (colorString.isEmpty()) {
+            throw IllegalArgumentException("Unknown color")
+        }
+        if (colorString[0] == '#') {
+            val hex = colorString.substring(1)
             return when (hex.length) {
-                6 -> (0xFF000000L or hex.toLong(16)).toInt()
-                8 -> hex.toLong(16).toInt()
-                3 -> {
-                    val r = hex[0].digitToInt(16) * 17
-                    val g = hex[1].digitToInt(16) * 17
-                    val b = hex[2].digitToInt(16) * 17
-                    rgb(r, g, b)
+                6 -> {
+                    val parsed = hex.toLongOrNull(16)
+                        ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    (0xFF000000L or parsed).toInt()
                 }
-                else -> BLACK
+                8 -> {
+                    val parsed = hex.toLongOrNull(16)
+                        ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    parsed.toInt()
+                }
+                3 -> {
+                    val r = hex[0].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    val g = hex[1].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    val b = hex[2].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    rgb(r * 17, g * 17, b * 17)
+                }
+                4 -> {
+                    val a = hex[0].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    val r = hex[1].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    val g = hex[2].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    val b = hex[3].digitToIntOrNull(16) ?: throw IllegalArgumentException("Unknown color: $colorString")
+                    argb(a * 17, r * 17, g * 17, b * 17)
+                }
+                else -> throw IllegalArgumentException("Unknown color: $colorString")
             }
         }
-        return BLACK
+        return namedColors[colorString.lowercase()]
+            ?: throw IllegalArgumentException("Unknown color: $colorString")
     }
 }
 
@@ -601,6 +645,8 @@ class Canvas {
     private var targetBitmap: Bitmap? = null
     internal var drawScope: DrawScope? = null
     internal var composeCanvas: androidx.compose.ui.graphics.Canvas? = null
+    private var offscreenClip: Rect? = null
+    private val offscreenClipStack = ArrayDeque<Rect?>()
 
     constructor(bitmap: Bitmap) {
         this.targetBitmap = bitmap
@@ -613,11 +659,17 @@ class Canvas {
 
     fun save(): Int {
         composeCanvas?.save()
-        return 1
+        if (targetBitmap != null) {
+            offscreenClipStack.addLast(offscreenClip?.let { Rect(it) })
+        }
+        return offscreenClipStack.size.coerceAtLeast(1)
     }
 
     fun restore() {
         composeCanvas?.restore()
+        if (targetBitmap != null && offscreenClipStack.isNotEmpty()) {
+            offscreenClip = offscreenClipStack.removeLast()
+        }
     }
 
     fun translate(dx: Float, dy: Float) {
@@ -646,6 +698,23 @@ class Canvas {
 
     fun clipRect(left: Float, top: Float, right: Float, bottom: Float): Boolean {
         composeCanvas?.clipRect(left, top, right, bottom)
+        targetBitmap?.let { bmp ->
+            val r = Rect(
+                left.toInt().coerceIn(0, bmp.width),
+                top.toInt().coerceIn(0, bmp.height),
+                kotlin.math.ceil(right.toDouble()).toInt().coerceIn(0, bmp.width),
+                kotlin.math.ceil(bottom.toDouble()).toInt().coerceIn(0, bmp.height)
+            )
+            val prev = offscreenClip
+            if (prev == null) {
+                offscreenClip = r
+            } else {
+                val copy = Rect(prev)
+                if (!copy.intersect(r)) copy.setEmpty()
+                offscreenClip = copy
+            }
+            return !offscreenClip!!.isEmpty
+        }
         return true
     }
 
@@ -653,6 +722,17 @@ class Canvas {
 
     fun clipRect(rect: Rect): Boolean =
         clipRect(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat())
+
+    private inline fun drawWithStyle(paint: Paint, block: (androidx.compose.ui.graphics.Paint) -> Unit) {
+        if (paint.style == Paint.Style.FILL_AND_STROKE) {
+            block(toComposePaint(paint, androidx.compose.ui.graphics.PaintingStyle.Fill))
+            if (paint.strokeWidth > 0f) {
+                block(toComposePaint(paint, androidx.compose.ui.graphics.PaintingStyle.Stroke))
+            }
+        } else {
+            block(toComposePaint(paint))
+        }
+    }
 
     fun drawColor(color: Int) {
         targetBitmap?.eraseColor(color)
@@ -668,7 +748,11 @@ class Canvas {
     }
 
     fun drawRect(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
-        composeCanvas?.drawRect(left, top, right, bottom, toComposePaint(paint))
+        targetBitmap?.let { bmp ->
+            fillOffscreenRect(bmp, left, top, right, bottom, paint.color)
+        }
+        val c = composeCanvas ?: return
+        drawWithStyle(paint) { p -> c.drawRect(left, top, right, bottom, p) }
     }
 
     fun drawRect(rect: RectF, paint: Paint) {
@@ -676,7 +760,8 @@ class Canvas {
     }
 
     fun drawRoundRect(left: Float, top: Float, right: Float, bottom: Float, rx: Float, ry: Float, paint: Paint) {
-        composeCanvas?.drawRoundRect(left, top, right, bottom, rx, ry, toComposePaint(paint))
+        val c = composeCanvas ?: return
+        drawWithStyle(paint) { p -> c.drawRoundRect(left, top, right, bottom, rx, ry, p) }
     }
 
     fun drawRoundRect(rect: RectF, rx: Float, ry: Float, paint: Paint) {
@@ -684,7 +769,8 @@ class Canvas {
     }
 
     fun drawCircle(cx: Float, cy: Float, radius: Float, paint: Paint) {
-        composeCanvas?.drawCircle(Offset(cx, cy), radius, toComposePaint(paint))
+        val c = composeCanvas ?: return
+        drawWithStyle(paint) { p -> c.drawCircle(Offset(cx, cy), radius, p) }
     }
 
     fun drawLine(startX: Float, startY: Float, stopX: Float, stopY: Float, paint: Paint) {
@@ -692,7 +778,8 @@ class Canvas {
     }
 
     fun drawPath(path: Path, paint: Paint) {
-        composeCanvas?.drawPath(path.composePath, toComposePaint(paint))
+        val c = composeCanvas ?: return
+        drawWithStyle(paint) { p -> c.drawPath(path.composePath, p) }
     }
 
     fun drawArc(
@@ -702,34 +789,38 @@ class Canvas {
         useCenter: Boolean,
         paint: Paint
     ) {
-        composeCanvas?.drawArc(
-            oval.left,
-            oval.top,
-            oval.right,
-            oval.bottom,
-            startAngle,
-            sweepAngle,
-            useCenter,
-            toComposePaint(paint)
-        )
+        val c = composeCanvas ?: return
+        drawWithStyle(paint) { p ->
+            c.drawArc(
+                oval.left,
+                oval.top,
+                oval.right,
+                oval.bottom,
+                startAngle,
+                sweepAngle,
+                useCenter,
+                p
+            )
+        }
     }
 
     fun drawText(text: String, x: Float, y: Float, paint: Paint) {
         val c = composeCanvas ?: return
         try {
             val skiaCanvas = c.nativeCanvas
-            val skiaPaint = org.jetbrains.skia.Paint().apply {
-                color = paint.color
-                isAntiAlias = true
+            org.jetbrains.skia.Paint().use { skiaPaint ->
+                skiaPaint.color = paint.color
+                skiaPaint.isAntiAlias = paint.isAntiAlias
+                Font(null, paint.textSize).use { font ->
+                    val measuredWidth = font.measureTextWidth(text)
+                    val drawX = when (paint.textAlign) {
+                        Paint.Align.LEFT -> x
+                        Paint.Align.CENTER -> x - measuredWidth / 2f
+                        Paint.Align.RIGHT -> x - measuredWidth
+                    }
+                    skiaCanvas.drawString(text, drawX, y, font, skiaPaint)
+                }
             }
-            val font = Font(null, paint.textSize)
-            val measuredWidth = font.measureTextWidth(text)
-            val drawX = when (paint.textAlign) {
-                Paint.Align.LEFT -> x
-                Paint.Align.CENTER -> x - measuredWidth / 2f
-                Paint.Align.RIGHT -> x - measuredWidth
-            }
-            skiaCanvas.drawString(text, drawX, y, font, skiaPaint)
         } catch (_: Exception) {
         }
     }
@@ -740,7 +831,8 @@ class Canvas {
             copyRegionToTargetBitmap(
                 bitmap,
                 Rect(0, 0, bitmap.width, bitmap.height),
-                RectF(left, top, left + bitmap.width, top + bitmap.height)
+                RectF(left, top, left + bitmap.width, top + bitmap.height),
+                paint?.isFilterBitmap == true
             )
             return
         }
@@ -753,7 +845,7 @@ class Canvas {
         if (bitmap.isRecycled) return
         val sRect = src ?: Rect(0, 0, bitmap.width, bitmap.height)
         targetBitmap?.let {
-            copyRegionToTargetBitmap(bitmap, sRect, dst)
+            copyRegionToTargetBitmap(bitmap, sRect, dst, paint?.isFilterBitmap == true)
             return
         }
         val c = composeCanvas ?: return
@@ -777,7 +869,31 @@ class Canvas {
         )
     }
 
-    private fun copyRegionToTargetBitmap(src: Bitmap, sRect: Rect, dst: RectF) {
+    private fun fillOffscreenRect(target: Bitmap, left: Float, top: Float, right: Float, bottom: Float, color: Int) {
+        val clip = offscreenClip
+        val x0 = max(left.roundToInt(), clip?.left ?: 0).coerceIn(0, target.width)
+        val y0 = max(top.roundToInt(), clip?.top ?: 0).coerceIn(0, target.height)
+        val x1 = min(right.roundToInt(), clip?.right ?: target.width).coerceIn(0, target.width)
+        val y1 = min(bottom.roundToInt(), clip?.bottom ?: target.height).coerceIn(0, target.height)
+        if (x1 <= x0 || y1 <= y0) return
+        val r = Color.red(color).toByte()
+        val g = Color.green(color).toByte()
+        val b = Color.blue(color).toByte()
+        val a = Color.alpha(color).toByte()
+        for (y in y0 until y1) {
+            var idx = (y * target.width + x0) * 4
+            for (x in x0 until x1) {
+                target.rgbaPixels[idx] = r
+                target.rgbaPixels[idx + 1] = g
+                target.rgbaPixels[idx + 2] = b
+                target.rgbaPixels[idx + 3] = a
+                idx += 4
+            }
+        }
+        target.generation++
+    }
+
+    private fun copyRegionToTargetBitmap(src: Bitmap, sRect: Rect, dst: RectF, filter: Boolean) {
         val target = targetBitmap ?: return
         val dw = dst.width().roundToInt().coerceAtLeast(1)
         val dh = dst.height().roundToInt().coerceAtLeast(1)
@@ -785,30 +901,61 @@ class Canvas {
         val sh = sRect.height().coerceAtLeast(1)
         val dx0 = dst.left.roundToInt()
         val dy0 = dst.top.roundToInt()
+        val clip = offscreenClip
+        val clipLeft = clip?.left ?: 0
+        val clipTop = clip?.top ?: 0
+        val clipRight = clip?.right ?: target.width
+        val clipBottom = clip?.bottom ?: target.height
+        if (clipRight <= clipLeft || clipBottom <= clipTop) return
+
+        val boxDownsample2x = filter && sw >= dw * 2 && sh >= dh * 2
+        val srcPixels = src.rgbaPixels
+        val dstPixels = target.rgbaPixels
+        var touched = false
+
         for (y in 0 until dh) {
             val ty = dy0 + y
-            if (ty !in 0 until target.height) continue
-            val sy = (sRect.top + (y * sh) / dh).coerceIn(0, src.height - 1)
+            if (ty < clipTop || ty >= clipBottom || ty !in 0 until target.height) continue
+            val sy0 = (sRect.top + (y * sh) / dh).coerceIn(0, src.height - 1)
+            val sy1 = if (boxDownsample2x) (sy0 + 1).coerceAtMost(src.height - 1) else sy0
             for (x in 0 until dw) {
                 val tx = dx0 + x
-                if (tx !in 0 until target.width) continue
-                val sx = (sRect.left + (x * sw) / dw).coerceIn(0, src.width - 1)
-                val sIdx = (sy * src.width + sx) * 4
+                if (tx < clipLeft || tx >= clipRight || tx !in 0 until target.width) continue
+                val sx0 = (sRect.left + (x * sw) / dw).coerceIn(0, src.width - 1)
                 val dIdx = (ty * target.width + tx) * 4
-                target.rgbaPixels[dIdx] = src.rgbaPixels[sIdx]
-                target.rgbaPixels[dIdx + 1] = src.rgbaPixels[sIdx + 1]
-                target.rgbaPixels[dIdx + 2] = src.rgbaPixels[sIdx + 2]
-                target.rgbaPixels[dIdx + 3] = src.rgbaPixels[sIdx + 3]
+                if (boxDownsample2x) {
+                    val sx1 = (sx0 + 1).coerceAtMost(src.width - 1)
+                    val i00 = (sy0 * src.width + sx0) * 4
+                    val i10 = (sy0 * src.width + sx1) * 4
+                    val i01 = (sy1 * src.width + sx0) * 4
+                    val i11 = (sy1 * src.width + sx1) * 4
+                    dstPixels[dIdx] = (((srcPixels[i00].toInt() and 0xFF) + (srcPixels[i10].toInt() and 0xFF) + (srcPixels[i01].toInt() and 0xFF) + (srcPixels[i11].toInt() and 0xFF)) shr 2).toByte()
+                    dstPixels[dIdx + 1] = (((srcPixels[i00 + 1].toInt() and 0xFF) + (srcPixels[i10 + 1].toInt() and 0xFF) + (srcPixels[i01 + 1].toInt() and 0xFF) + (srcPixels[i11 + 1].toInt() and 0xFF)) shr 2).toByte()
+                    dstPixels[dIdx + 2] = (((srcPixels[i00 + 2].toInt() and 0xFF) + (srcPixels[i10 + 2].toInt() and 0xFF) + (srcPixels[i01 + 2].toInt() and 0xFF) + (srcPixels[i11 + 2].toInt() and 0xFF)) shr 2).toByte()
+                    dstPixels[dIdx + 3] = (((srcPixels[i00 + 3].toInt() and 0xFF) + (srcPixels[i10 + 3].toInt() and 0xFF) + (srcPixels[i01 + 3].toInt() and 0xFF) + (srcPixels[i11 + 3].toInt() and 0xFF)) shr 2).toByte()
+                } else {
+                    val sIdx = (sy0 * src.width + sx0) * 4
+                    dstPixels[dIdx] = srcPixels[sIdx]
+                    dstPixels[dIdx + 1] = srcPixels[sIdx + 1]
+                    dstPixels[dIdx + 2] = srcPixels[sIdx + 2]
+                    dstPixels[dIdx + 3] = srcPixels[sIdx + 3]
+                }
+                touched = true
             }
         }
-        target.generation++
+        if (touched) {
+            target.generation++
+        }
     }
 
-    private fun toComposePaint(paint: Paint): androidx.compose.ui.graphics.Paint {
+    private fun toComposePaint(
+        paint: Paint,
+        overrideStyle: androidx.compose.ui.graphics.PaintingStyle? = null
+    ): androidx.compose.ui.graphics.Paint {
         return androidx.compose.ui.graphics.Paint().apply {
             color = androidx.compose.ui.graphics.Color(paint.color)
             isAntiAlias = paint.isAntiAlias
-            style = when (paint.style) {
+            style = overrideStyle ?: when (paint.style) {
                 Paint.Style.FILL -> androidx.compose.ui.graphics.PaintingStyle.Fill
                 Paint.Style.STROKE -> androidx.compose.ui.graphics.PaintingStyle.Stroke
                 Paint.Style.FILL_AND_STROKE -> androidx.compose.ui.graphics.PaintingStyle.Fill

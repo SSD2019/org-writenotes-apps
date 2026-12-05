@@ -34,6 +34,15 @@ bool wn_session_render_rgba(
     float originX,
     float originY
 );
+bool wn_session_render_tile_scaled_rgba(
+    int64_t handle,
+    uint8_t* dstRgba,
+    int width,
+    int height,
+    float originX,
+    float originY,
+    float scale
+);
 bool wn_session_render_dirty_rgba(
     int64_t handle,
     uint8_t* dstRgba,
@@ -45,7 +54,10 @@ bool wn_session_render_dirty_rgba(
     float bottom
 );
 
-// Pen & Active Stroke (supports Apple Pencil 240Hz coalesced batches, tilt, and Pencil Pro roll/chiselAngle)
+// Pen & Active Stroke
+// Canonical tilt units across JNI/C-ABI: radians (`tiltX`, `tiltY` in [-pi/2, pi/2];
+// total tilt magnitude hypot(tiltX, tiltY) in [0, pi/2]). Values with hypot > 1.6f are
+// defensively converted from degrees via pi/180.
 void wn_session_set_pen(
     int64_t handle,
     int colorArgb,
@@ -86,6 +98,7 @@ int wn_session_snap_active_stroke_to_shape(
     int* outNumPoints
 );
 void wn_session_end_stroke(int64_t handle, int* outDimsAndDirty6);
+void wn_session_cancel_stroke(int64_t handle);
 
 // Erasers (Stroke, Segment, Ruled Line, Free/Image Segment)
 bool wn_session_erase_at(int64_t handle, float x, float y, float radius, float* outDirtyBounds4);
@@ -220,6 +233,8 @@ bool wn_session_set_template_image_opacity(int64_t handle, float opacity);
 void wn_session_set_render_theme(int64_t handle, bool isDark, uint32_t darkBgArgb, uint32_t darkFgArgb);
 
 // History & Metadata
+void wn_session_begin_undo_group(int64_t handle);
+void wn_session_end_undo_group(int64_t handle);
 bool wn_session_undo(int64_t handle, int* outNewDims2);
 bool wn_session_redo(int64_t handle, int* outNewDims2);
 bool wn_session_can_undo(int64_t handle);

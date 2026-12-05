@@ -26,7 +26,9 @@
 #include <android/bitmap.h>
 #endif
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 // Stylus Labs Write core headers (from android/cpp/Write/syncscribble & submodules)
@@ -47,12 +49,41 @@ static constexpr int AUTO_EXPAND_MARGIN_PX = 120;
 static constexpr int AUTO_EXPAND_STEP_PX   = 320;
 
 static void ensureSharedBoundsCalcInitialized() {
-    if (!SvgDocument::sharedBoundsCalc) {
+    static std::once_flag s_onceFlag;
+    std::call_once(s_onceFlag, []() {
         static Painter s_boundsPainter(Painter::PAINT_NULL | Painter::NO_TEXT);
         static SvgPainter s_boundsCalc(&s_boundsPainter);
         SvgDocument::sharedBoundsCalc = &s_boundsCalc;
+        Element::ERASE_IMAGES = true;
+    });
+}
+
+static int parseStrokeOrImgSeqId(const char* id) {
+    if (!id || !id[0]) return 0;
+    const char* numStr = nullptr;
+    if (std::strncmp(id, "s_", 2) == 0) {
+        numStr = id + 2;
+    } else if (std::strncmp(id, "img_", 4) == 0) {
+        numStr = id + 4;
+    } else {
+        return 0;
     }
-    Element::ERASE_IMAGES = true;
+    if (!*numStr) return 0;
+    char* endPtr = nullptr;
+    long val = std::strtol(numStr, &endPtr, 10);
+    if (endPtr == numStr || val <= 0 || val > INT_MAX) return 0;
+    return static_cast<int>(val);
+}
+
+static int scanMaxStrokeSeqInTree(const SvgNode* node) {
+    if (!node) return 0;
+    int maxId = parseStrokeOrImgSeqId(node->xmlId());
+    if (const auto* container = node->asContainerNode()) {
+        for (const SvgNode* child : container->children()) {
+            maxId = std::max(maxId, scanMaxStrokeSeqInTree(child));
+        }
+    }
+    return maxId;
 }
 
 static bool isPointInPolygon(float px, float py, const float* xyPoints, int numFloats) {
@@ -101,6 +132,8 @@ NativeCanvasSession::NativeCanvasSession(int width, int height, int xRuling, int
       m_height(height),
       m_xRuling(xRuling),
       m_yRuling(yRuling),
+      m_boundsPainter(std::make_unique<Painter>(Painter::PAINT_NULL | Painter::NO_TEXT)),
+      m_boundsCalc(std::make_unique<SvgPainter>(m_boundsPainter.get())),
       m_doc(std::make_unique<Document>()) {
     ensureSharedBoundsCalcInitialized();
     PageProperties props(
@@ -114,6 +147,7 @@ NativeCanvasSession::NativeCanvasSession(int width, int height, int xRuling, int
     );
     m_page = new Page(props);
     if (m_page->svgDoc) {
+        m_page->svgDoc->boundsCalculator = m_boundsCalc.get();
         m_page->svgDoc->setViewBox(Rect());
     }
     m_doc->insertPage(m_page);
@@ -181,6 +215,7 @@ void NativeCanvasSession::rebuildProceduralRuleLayer() {
     newRuleNode->setAttribute("vector-effect", "non-scaling-stroke");
     newRuleNode->addClass("ruleline");
     newRuleNode->addClass("customruling");
+    newRuleNode->addClass("write-procedural-ruling");
     newRuleNode->addClass("write-scale-down");
 
     SvgNode* before = m_page->svgDoc->children().empty() ? nullptr : m_page->svgDoc->children().front();
@@ -398,6 +433,12 @@ void NativeCanvasSession::rebuildProceduralRuleLayer() {
         newRuleNode->addChild(marginNode);
     }
 
+    for (SvgNode* ch : newRuleNode->children()) {
+        if (ch && !ch->hasClass("pagerect") && !ch->hasClass("leftmargin")) {
+            ch->addClass("write-procedural-rule");
+        }
+    }
+
     m_page->onPageSizeChange();
 }
 
@@ -414,14 +455,30 @@ bool NativeCanvasSession::loadSvgzBytes(const uint8_t* bytes, size_t length) {
         return false;
     }
     m_selectedElements.clear();
+    m_activeStroke.reset();
+    m_activeInputPoints.clear();
+    m_activeStrokeSnapped = false;
+    m_undoGroupDepth = 0;
+
     m_doc = std::move(newDoc);
     m_page = m_doc->pages.front();
-    m_page->ensureLoaded(false);
+    int maxParsedId = 0;
     for (Page* p : m_doc->pages) {
-        if (p && p->svgDoc) {
+        if (!p) continue;
+        p->ensureLoaded(false);
+        if (p->svgDoc) {
+            p->svgDoc->boundsCalculator = m_boundsCalc.get();
             p->svgDoc->setViewBox(Rect());
         }
+        if (p->contentNode) {
+            maxParsedId = std::max(maxParsedId, scanMaxStrokeSeqInTree(p->contentNode));
+        }
+        if (p->ruleNode) {
+            maxParsedId = std::max(maxParsedId, scanMaxStrokeSeqInTree(p->ruleNode));
+        }
     }
+    m_strokeSeq = std::max(m_strokeSeq, maxParsedId);
+
     m_width = static_cast<int>(m_page->width());
     m_height = static_cast<int>(m_page->height());
     m_xRuling = static_cast<int>(m_page->xruling());
@@ -434,19 +491,116 @@ bool NativeCanvasSession::loadSvgzBytes(const uint8_t* bytes, size_t length) {
 }
 
 std::vector<uint8_t> NativeCanvasSession::exportSvgzBytes() {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (!m_doc) return {};
-    if (m_page && m_page->contentNode) {
-        m_page->contentNode->setAttr("rulingstyle", rulingStyleToName(m_rulingStyle));
+    static constexpr int kSvgzBorder = 10;
+    static constexpr size_t kMaxBlockInfoCount = 1024;
+    static const char* kSvgzHeader =
+        "<svg id=\"write-document\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n"
+        "<rect id=\"write-doc-background\" width=\"100%\" height=\"100%\" fill=\"#808080\"/>\n";
+    static const char* kSvgzCss =
+        "\n<style type=\"text/css\"><![CDATA[\n"
+        "  #write-document, #write-doc-background { width: %.0fpx;  height: %.0fpx; }\n"
+        "]]></style>\n";
+
+    std::vector<std::string> serializedPages;
+    std::string serializedFooter;
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_mutex);
+        if (!m_doc || m_doc->pages.empty()) return {};
+        if (m_page && m_page->contentNode) {
+            m_page->contentNode->setAttr("rulingstyle", rulingStyleToName(m_rulingStyle));
+        }
+
+        Dim totalHeight = kSvgzBorder;
+        Dim maxWidth = 0;
+        serializedPages.reserve(m_doc->pages.size());
+        std::vector<std::pair<Dim, Dim>> pageDims;
+        pageDims.reserve(m_doc->pages.size());
+
+        pugi::xml_node cfgNode = m_doc->getConfigNode();
+
+        for (size_t idx = 0; idx < m_doc->pages.size(); ++idx) {
+            Page* p = m_doc->pages[idx];
+            if (!p) continue;
+            if (p->svgDoc && (!p->svgDoc->xmlId() || !p->svgDoc->xmlId()[0])) {
+                p->svgDoc->setXmlId(fstring("page_%03d", static_cast<int>(idx + 1)).c_str());
+            }
+            MemStream pageStream(64 * 1024);
+            if (!p->saveSVG(pageStream, kSvgzBorder, totalHeight)) {
+                return {};
+            }
+            serializedPages.emplace_back(pageStream.data(), pageStream.size());
+            pageDims.emplace_back(p->width(), p->height());
+            totalHeight += p->props.height + 2 * kSvgzBorder;
+            maxWidth = std::max(maxWidth, p->props.width);
+        }
+        if (serializedPages.empty()) return {};
+
+        MemStream footerStream(4096);
+        footerStream << "<defs id=\"write-defs\">\n";
+        footerStream << "<g id=\"write-pages\">\n";
+        for (size_t i = 0; i < pageDims.size(); ++i) {
+            footerStream << fstring(
+                "  <use href=\"#page_%03d\" width=\"%.0f\" height=\"%.0f\"/>\n",
+                static_cast<int>(i + 1),
+                pageDims[i].first,
+                pageDims[i].second
+            );
+        }
+        footerStream << "</g>\n\n";
+        PugiXMLWriter xmlWriter(footerStream);
+        if (cfgNode) {
+            cfgNode.print(xmlWriter, "  ");
+        }
+        footerStream << fstring(kSvgzCss, maxWidth + 2 * kSvgzBorder, totalHeight + kSvgzBorder)
+                     << "</defs>\n</svg>\n";
+        serializedFooter.assign(footerStream.data(), footerStream.size());
     }
+
+    // Lock-free deflate / BGZ compression completely outside m_mutex
     MemStream outStream(256 * 1024);
-    bool saved = m_doc->saveBgz(&outStream, /*thumb=*/nullptr, Document::SAVE_FORCE | Document::SAVE_COPY);
-    if (m_doc->blockStream.get() == &outStream) {
-        m_doc->blockStream.release();
-    }
-    if (!saved) {
+    minigz_io_t zoutstrm(outStream);
+    std::vector<bgz_block_info_t> localBlockInfo;
+    localBlockInfo.reserve(serializedPages.size() + 3);
+
+    uint32_t crc32 = MINIZ_GZ_CRC32_INIT;
+    uint32_t totalLen = 0;
+    constexpr int kDeflateLevel = 6;
+
+    bgz_header(zoutstrm, static_cast<uint16_t>(kMaxBlockInfoCount * sizeof(bgz_block_info_t)));
+    localBlockInfo.push_back({static_cast<uint32_t>(outStream.tell()), crc32, totalLen, 0});
+
+    auto compressBlock = [&](const char* data, size_t size, bool finishStream) -> bool {
+        MemStream inBlk(data, size);
+        minigz_io_t zin(inBlk);
+        int flags = finishStream ? kDeflateLevel : (kDeflateLevel | MINIZ_GZ_NO_FINISH);
+        int nout = miniz_go(flags, zin, zoutstrm, &crc32);
+        if (nout < 0) return false;
+        totalLen += static_cast<uint32_t>(nout);
+        localBlockInfo.push_back({static_cast<uint32_t>(outStream.tell()), crc32, totalLen, 0});
+        return true;
+    };
+
+    if (!compressBlock(kSvgzHeader, std::strlen(kSvgzHeader), /*finishStream=*/false)) {
         return {};
     }
+    for (const std::string& pageXml : serializedPages) {
+        if (!compressBlock(pageXml.data(), pageXml.size(), /*finishStream=*/false)) {
+            return {};
+        }
+    }
+    if (!compressBlock(serializedFooter.data(), serializedFooter.size(), /*finishStream=*/true)) {
+        return {};
+    }
+
+    gzip_footer(zoutstrm, static_cast<int>(totalLen), crc32);
+    bgz_write_index(
+        zoutstrm,
+        localBlockInfo.data(),
+        localBlockInfo.size() > kMaxBlockInfoCount ? 0 : localBlockInfo.size()
+    );
+    outStream.flush();
+
     const uint8_t* rawPtr = reinterpret_cast<const uint8_t*>(outStream.data());
     return std::vector<uint8_t>(rawPtr, rawPtr + outStream.size());
 }
@@ -466,11 +620,231 @@ void NativeCanvasSession::setRenderTheme(bool isDark, uint32_t darkBgArgb, uint3
     }
 }
 
+bool NativeCanvasSession::renderTileScaledToPixels(
+    uint8_t* dstPixels,
+    int bmpWidth,
+    int bmpHeight,
+    float originX,
+    float originY,
+    float scale,
+    int dstStrideBytes
+) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!dstPixels || bmpWidth <= 0 || bmpHeight <= 0 || !m_page || !(scale > 1e-4f)) return false;
+    const size_t rowBytes = static_cast<size_t>(bmpWidth) * 4;
+    const size_t strideBytes = (dstStrideBytes > 0) ? static_cast<size_t>(dstStrideBytes) : rowBytes;
+    if (strideBytes < rowBytes) return false;
+    if (!m_swPainter) {
+        m_swPainter = std::make_unique<Painter>(
+            Painter::PAINT_SW | Painter::NO_TEXT | Painter::ALIGN_SCISSOR
+        );
+    }
+
+    const Rect tileRect = Rect::ltwh(
+        static_cast<Dim>(originX),
+        static_cast<Dim>(originY),
+        static_cast<Dim>(bmpWidth) / static_cast<Dim>(scale),
+        static_cast<Dim>(bmpHeight) / static_cast<Dim>(scale)
+    );
+
+    const Color savedPagePropColor = m_page->props.color;
+    const bool pageIsLight =
+        (savedPagePropColor.red() * 299 + savedPagePropColor.green() * 587 + savedPagePropColor.blue() * 114) >= 128000;
+
+    std::vector<std::pair<SvgNode*, std::vector<SvgAttr>>> savedNodeAttrs;
+    auto saveAttrs = [&](SvgNode* n) {
+        savedNodeAttrs.emplace_back(n, n->attrs);
+    };
+
+    if (m_renderDarkTheme) {
+        const Color darkBg = Color::fromArgb(m_darkBgArgb).opaque();
+        const Color darkFg = Color::fromArgb(m_darkFgArgb).opaque();
+        const Color darkRule = Color::fromArgb(0xFF334155);
+
+        if (pageIsLight) {
+            m_page->props.color = darkBg;
+            if (m_page->ruleNode) {
+                Color ruleGroupStroke = m_page->ruleNode->getColorAttr("stroke", Color::NONE);
+                if (ruleGroupStroke != Color::NONE && ruleGroupStroke != Color::INVALID_COLOR) {
+                    saveAttrs(m_page->ruleNode);
+                    float rop = m_page->ruleNode->getFloatAttr("stroke-opacity", 1.0f);
+                    Color adaptedRule = darkRule;
+                    adaptedRule.setAlphaF(rop);
+                    setSvgStrokeColor(m_page->ruleNode, adaptedRule);
+                }
+                for (SvgNode* rChild : m_page->ruleNode->children()) {
+                    if (!rChild) continue;
+                    if (rChild->hasClass("pagerect") || rChild->hasClass("pagebg")) {
+                        saveAttrs(rChild);
+                        setSvgFillColor(rChild, darkBg);
+                    } else if (!rChild->hasClass("leftmargin") && rChild->type() == SvgNode::PATH) {
+                        const Rect rBounds = rChild->bounds();
+                        if (rBounds.isValid() && !rBounds.intersects(tileRect)) continue;
+                        Color rc = rChild->getColorAttr("stroke", Color::NONE);
+                        if (rc != Color::NONE && rc != Color::INVALID_COLOR && !(rc.red() > 180 && rc.green() < 80)) {
+                            saveAttrs(rChild);
+                            float rop = rChild->getFloatAttr("stroke-opacity", 1.0f);
+                            Color adaptedRule = darkRule;
+                            adaptedRule.setAlphaF(rop);
+                            setSvgStrokeColor(rChild, adaptedRule);
+                        }
+                    }
+                }
+            }
+        }
+
+        auto isDarkInk = [](const Color& c, float opacity) -> bool {
+            return c != Color::NONE && c != Color::INVALID_COLOR &&
+                   c.alpha() > 100 && opacity > 0.4f &&
+                   c.red() < 75 && c.green() < 75 && c.blue() < 85;
+        };
+        auto adaptContentTree = [&](auto& self, SvgNode* node) -> void {
+            if (!node || node->hasClass("write-highlighter")) return;
+            if (node != m_page->contentNode) {
+                const Rect nodeBounds = node->bounds();
+                if (nodeBounds.isValid() && !nodeBounds.intersects(tileRect)) return;
+            }
+            if (auto* container = node->asContainerNode()) {
+                for (SvgNode* child : container->children()) {
+                    self(self, child);
+                }
+            }
+            if (node == m_page->contentNode) return;
+            Color fillCol = node->getColorAttr("fill", Color::NONE);
+            float fillOp = node->getFloatAttr("fill-opacity", 1.0f);
+            Color strokeCol = node->getColorAttr("stroke", Color::NONE);
+            float strokeOp = node->getFloatAttr("stroke-opacity", 1.0f);
+            bool darkFill = isDarkInk(fillCol, fillOp);
+            bool darkStroke = isDarkInk(strokeCol, strokeOp);
+            if (darkFill || darkStroke) {
+                saveAttrs(node);
+                if (darkFill) {
+                    Color f = darkFg;
+                    f.setAlphaF(fillOp);
+                    setSvgFillColor(node, f);
+                }
+                if (darkStroke) {
+                    Color s = darkFg;
+                    s.setAlphaF(strokeOp);
+                    setSvgStrokeColor(node, s);
+                }
+            }
+        };
+        if (m_page->contentNode) {
+            adaptContentTree(adaptContentTree, m_page->contentNode);
+        }
+    } else {
+        const Color lightBg = Color::fromArgb(0xFFFFFDF8).opaque();
+        const Color lightFg = Color::fromArgb(0xFF1E293B).opaque();
+        const Color lightRule = Color::fromArgb(0x334A90E2);
+
+        if (!pageIsLight) {
+            m_page->props.color = lightBg;
+            if (m_page->ruleNode) {
+                Color ruleGroupStroke = m_page->ruleNode->getColorAttr("stroke", Color::NONE);
+                if (ruleGroupStroke != Color::NONE && ruleGroupStroke != Color::INVALID_COLOR) {
+                    saveAttrs(m_page->ruleNode);
+                    setSvgStrokeColor(m_page->ruleNode, lightRule);
+                }
+                for (SvgNode* rChild : m_page->ruleNode->children()) {
+                    if (!rChild) continue;
+                    if (rChild->hasClass("pagerect") || rChild->hasClass("pagebg")) {
+                        saveAttrs(rChild);
+                        setSvgFillColor(rChild, lightBg);
+                    }
+                }
+            }
+        }
+
+        auto isWhiteInk = [](const Color& c, float opacity) -> bool {
+            return c != Color::NONE && c != Color::INVALID_COLOR &&
+                   c.alpha() > 100 && opacity > 0.4f &&
+                   c.red() > 205 && c.green() > 205 && c.blue() > 205;
+        };
+        auto adaptLightTree = [&](auto& self, SvgNode* node) -> void {
+            if (!node || node->hasClass("write-highlighter")) return;
+            if (node != m_page->contentNode) {
+                const Rect nodeBounds = node->bounds();
+                if (nodeBounds.isValid() && !nodeBounds.intersects(tileRect)) return;
+            }
+            if (auto* container = node->asContainerNode()) {
+                for (SvgNode* child : container->children()) {
+                    self(self, child);
+                }
+            }
+            if (node == m_page->contentNode) return;
+            Color fillCol = node->getColorAttr("fill", Color::NONE);
+            float fillOp = node->getFloatAttr("fill-opacity", 1.0f);
+            Color strokeCol = node->getColorAttr("stroke", Color::NONE);
+            float strokeOp = node->getFloatAttr("stroke-opacity", 1.0f);
+            bool whiteFill = isWhiteInk(fillCol, fillOp);
+            bool whiteStroke = isWhiteInk(strokeCol, strokeOp);
+            if (whiteFill || whiteStroke) {
+                saveAttrs(node);
+                if (whiteFill) {
+                    Color f = lightFg;
+                    f.setAlphaF(fillOp);
+                    setSvgFillColor(node, f);
+                }
+                if (whiteStroke) {
+                    Color s = lightFg;
+                    s.setAlphaF(strokeOp);
+                    setSvgStrokeColor(node, s);
+                }
+            }
+        };
+        if (m_page->contentNode) {
+            adaptLightTree(adaptLightTree, m_page->contentNode);
+        }
+    }
+
+    const bool needsStaging = (strideBytes != rowBytes);
+    std::vector<uint8_t> staging;
+    uint8_t* renderDst = dstPixels;
+    if (needsStaging) {
+        staging.resize(rowBytes * static_cast<size_t>(bmpHeight));
+        renderDst = staging.data();
+    }
+
+    Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, renderDst);
+    targetImg.fill(m_page->props.color.color);
+    m_swPainter->setTarget(&targetImg);
+    m_swPainter->beginFrame(1.0f);
+    m_swPainter->transform(Transform2D(scale, 0.0f, 0.0f, scale, -originX * scale, -originY * scale));
+    m_page->draw(m_swPainter.get(), tileRect, /*rulelines=*/true);
+    if (m_activeStroke && m_activeStroke->getElement() && m_activeStroke->getElement()->node) {
+        SvgPainter(m_swPainter.get()).drawNode(m_activeStroke->getElement()->node, tileRect);
+    }
+    m_swPainter->endFrame();
+    m_swPainter->setTarget(nullptr);
+    targetImg.data = nullptr;
+
+    if (needsStaging) {
+        for (int y = 0; y < bmpHeight; ++y) {
+            std::memcpy(
+                dstPixels + static_cast<size_t>(y) * strideBytes,
+                staging.data() + static_cast<size_t>(y) * rowBytes,
+                rowBytes
+            );
+        }
+    }
+
+    m_page->props.color = savedPagePropColor;
+    for (auto it = savedNodeAttrs.rbegin(); it != savedNodeAttrs.rend(); ++it) {
+        it->first->attrs = std::move(it->second);
+    }
+
+    return true;
+}
+
 bool NativeCanvasSession::renderToPixels(
     uint8_t* dstPixels, int bmpWidth, int bmpHeight, float originX, float originY, int dstStrideBytes
 ) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!dstPixels || bmpWidth <= 0 || bmpHeight <= 0 || !m_page) return false;
+    if (originX != 0.0f || originY != 0.0f) {
+        return renderTileScaledToPixels(dstPixels, bmpWidth, bmpHeight, originX, originY, 1.0f, dstStrideBytes);
+    }
     const size_t rowBytes = static_cast<size_t>(bmpWidth) * 4;
     const size_t strideBytes = (dstStrideBytes > 0) ? static_cast<size_t>(dstStrideBytes) : rowBytes;
     if (strideBytes < rowBytes) return false;
@@ -877,45 +1251,56 @@ bool NativeCanvasSession::renderDirtyRectToPixels(
     }
 
     const bool needsStaging = (strideBytes != rowBytes);
-    std::vector<uint8_t> staging;
-    uint8_t* renderDst = dstPixels;
-    if (needsStaging) {
-        staging.resize(rowBytes * static_cast<size_t>(bmpHeight));
-        renderDst = staging.data();
-    }
-
-    // Clear only the dirty sub-rectangle rows in the target RGBA buffer
     const uint32_t bgPixel = m_page->props.color.color;
-    uint32_t* pixelRows = reinterpret_cast<uint32_t*>(renderDst);
-    for (int y = y0; y < y1; ++y) {
-        std::fill_n(pixelRows + static_cast<size_t>(y) * bmpWidth + x0, dirtyW, bgPixel);
-    }
-
-    Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, renderDst);
-    m_swPainter->setTarget(&targetImg);
-    m_swPainter->beginFrame(1.0f);
-    if (std::abs(scaleX - 1.0f) > 1e-4f || std::abs(scaleY - 1.0f) > 1e-4f) {
-        m_swPainter->transform(Transform2D(scaleX, 0.0f, 0.0f, scaleY, 0.0f, 0.0f));
-    }
-    m_swPainter->setClipRect(clipRect);
-    m_page->draw(m_swPainter.get(), clipRect, /*rulelines=*/true);
-    if (m_activeStroke && m_activeStroke->getElement() && m_activeStroke->getElement()->node) {
-        SvgPainter(m_swPainter.get()).drawNode(m_activeStroke->getElement()->node, clipRect);
-    }
-    m_swPainter->endFrame();
-    m_swPainter->setTarget(nullptr);
-    targetImg.data = nullptr;
 
     if (needsStaging) {
+        // Allocate staging ONLY for the dirty sub-rectangle (dirtyW * dirtyH * 4), never the full bitmap!
         const size_t dirtyRowBytes = static_cast<size_t>(dirtyW) * 4;
+        std::vector<uint8_t> staging(dirtyRowBytes * static_cast<size_t>(dirtyH));
+        Image subImg = Image::fromPixelsNoCopy(dirtyW, dirtyH, staging.data());
+        subImg.fill(bgPixel);
+        m_swPainter->setTarget(&subImg);
+        m_swPainter->beginFrame(1.0f);
+        m_swPainter->transform(
+            Transform2D(scaleX, 0.0f, 0.0f, scaleY, -static_cast<float>(x0), -static_cast<float>(y0))
+        );
+        m_page->draw(m_swPainter.get(), clipRect, /*rulelines=*/true);
+        if (m_activeStroke && m_activeStroke->getElement() && m_activeStroke->getElement()->node) {
+            SvgPainter(m_swPainter.get()).drawNode(m_activeStroke->getElement()->node, clipRect);
+        }
+        m_swPainter->endFrame();
+        m_swPainter->setTarget(nullptr);
+        subImg.data = nullptr;
+
         const size_t x0Bytes = static_cast<size_t>(x0) * 4;
-        for (int y = y0; y < y1; ++y) {
+        for (int row = 0; row < dirtyH; ++row) {
             std::memcpy(
-                dstPixels + static_cast<size_t>(y) * strideBytes + x0Bytes,
-                staging.data() + static_cast<size_t>(y) * rowBytes + x0Bytes,
+                dstPixels + static_cast<size_t>(y0 + row) * strideBytes + x0Bytes,
+                staging.data() + static_cast<size_t>(row) * dirtyRowBytes,
                 dirtyRowBytes
             );
         }
+    } else {
+        // Clear only the dirty sub-rectangle rows in the target RGBA buffer
+        uint32_t* pixelRows = reinterpret_cast<uint32_t*>(dstPixels);
+        for (int y = y0; y < y1; ++y) {
+            std::fill_n(pixelRows + static_cast<size_t>(y) * bmpWidth + x0, dirtyW, bgPixel);
+        }
+
+        Image targetImg = Image::fromPixelsNoCopy(bmpWidth, bmpHeight, dstPixels);
+        m_swPainter->setTarget(&targetImg);
+        m_swPainter->beginFrame(1.0f);
+        if (std::abs(scaleX - 1.0f) > 1e-4f || std::abs(scaleY - 1.0f) > 1e-4f) {
+            m_swPainter->transform(Transform2D(scaleX, 0.0f, 0.0f, scaleY, 0.0f, 0.0f));
+        }
+        m_swPainter->setClipRect(clipRect);
+        m_page->draw(m_swPainter.get(), clipRect, /*rulelines=*/true);
+        if (m_activeStroke && m_activeStroke->getElement() && m_activeStroke->getElement()->node) {
+            SvgPainter(m_swPainter.get()).drawNode(m_activeStroke->getElement()->node, clipRect);
+        }
+        m_swPainter->endFrame();
+        m_swPainter->setTarget(nullptr);
+        targetImg.data = nullptr;
     }
 
     m_page->props.color = savedPagePropColor;
@@ -1330,16 +1715,30 @@ std::string NativeCanvasSession::endStroke(
     }
     if (!m_activeStroke || !m_page) return "";
 
+    if (m_activeStroke->getElement() && m_activeStroke->getElement()->node && m_page->svgDoc) {
+        m_activeStroke->getElement()->node->setParent(m_page->svgDoc.get());
+    }
     Element* elem = m_activeStroke->finish();
     m_activeStroke.reset();
+    m_activeInputPoints.clear();
+    m_activeStrokeSnapped = false;
     if (!elem) return "";
+    if (elem->node) {
+        elem->node->setParent(nullptr);
+    }
 
     ++m_strokeSeq;
     std::string strokeId = "s_" + std::to_string(m_strokeSeq);
     elem->node->setXmlId(strokeId.c_str());
+    if (Color(m_penColor).alpha() < 245) {
+        elem->node->addClass("write-highlighter");
+    }
 
     int prevHeight = m_height;
-    m_doc->history->startAction(0);
+    const bool ownUndoAction = (m_undoGroupDepth <= 0);
+    if (ownUndoAction) {
+        m_doc->history->startAction(0);
+    }
     Element* beforeElem = nullptr;
     if (((m_penColor >> 24) & 0xFF) < 0xFF) {
         for (Element* existing : m_page->children()) {
@@ -1356,7 +1755,9 @@ std::string NativeCanvasSession::endStroke(
         if (outHeightExpanded) *outHeightExpanded = true;
         if (outNewHeight) *outNewHeight = newH;
     }
-    m_doc->history->endAction();
+    if (ownUndoAction) {
+        m_doc->history->endAction();
+    }
 
     if (outDirtyBounds4) {
         if (!bbox.isValid()) {
@@ -1378,6 +1779,35 @@ std::string NativeCanvasSession::endStroke(
     MemStream xmlBuf;
     SvgWriter::save(elem->node, xmlBuf, "");
     return std::string(xmlBuf.data(), xmlBuf.size());
+}
+
+void NativeCanvasSession::cancelStroke() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    m_activeStroke.reset();
+    m_activeInputPoints.clear();
+    m_activeStrokeSnapped = false;
+}
+
+void NativeCanvasSession::beginUndoGroup() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (m_undoGroupDepth == 0) {
+        if (m_doc && m_doc->history) {
+            m_doc->history->startAction(0);
+        }
+    }
+    ++m_undoGroupDepth;
+}
+
+void NativeCanvasSession::endUndoGroup() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (m_undoGroupDepth <= 0) {
+        m_undoGroupDepth = 0;
+        return;
+    }
+    --m_undoGroupDepth;
+    if (m_undoGroupDepth == 0 && m_doc && m_doc->history) {
+        m_doc->history->endAction();
+    }
 }
 
 bool NativeCanvasSession::eraseAt(float x, float y, float radius, float* outDirtyBounds4) {
@@ -1410,11 +1840,16 @@ bool NativeCanvasSession::eraseSegment(
     }
     if (toRemove.empty()) return false;
 
-    m_doc->history->startAction(0);
+    const bool ownUndoAction = (m_undoGroupDepth <= 0);
+    if (ownUndoAction) {
+        m_doc->history->startAction(0);
+    }
     for (Element* el : toRemove) {
         m_page->removeStroke(el);
     }
-    m_doc->history->endAction();
+    if (ownUndoAction) {
+        m_doc->history->endAction();
+    }
     sanitizeSelection();
     if (outDirtyBounds4 && dirty.isValid()) {
         Rect padded = dirty.pad(6.0f);
@@ -1443,11 +1878,16 @@ bool NativeCanvasSession::eraseRuledLineAt(float y, float* outDirtyBounds4) {
     }
     if (toRemove.empty()) return false;
 
-    m_doc->history->startAction(0);
+    const bool ownUndoAction = (m_undoGroupDepth <= 0);
+    if (ownUndoAction) {
+        m_doc->history->startAction(0);
+    }
     for (Element* el : toRemove) {
         m_page->removeStroke(el);
     }
-    m_doc->history->endAction();
+    if (ownUndoAction) {
+        m_doc->history->endAction();
+    }
     sanitizeSelection();
     if (outDirtyBounds4 && dirty.isValid()) {
         Rect padded = dirty.pad(6.0f);
@@ -1478,6 +1918,7 @@ bool NativeCanvasSession::eraseFreeSegment(
 
     struct TouchedStroke {
         Element* orig;
+        Element* clone;
         Element* next;
     };
     std::vector<TouchedStroke> touchedList;
@@ -1489,19 +1930,35 @@ bool NativeCanvasSession::eraseFreeSegment(
         Element* nextEl = (it != strokes.end()) ? *it : nullptr;
         if (!el || !el->bbox().intersects(hitBox)) continue;
         Rect origBBox = el->bbox();
-        if (el->freeErase(p0, p1, static_cast<Dim>(radius))) {
-            touchedList.push_back({el, nextEl});
+        if (el->isPathElement() || el->isMultiStroke()) {
+            // Clone before calling freeErase / getEraseSubPaths so el's original Path2D
+            // is NOT cleared in-place before m_page->removeStroke(el) records StrokeDeletedItem!
+            Element* clone = el->cloneNode();
+            if (!clone) continue;
+            if (clone->freeErase(p0, p1, static_cast<Dim>(radius))) {
+                touchedList.push_back({el, clone, nextEl});
+                dirty.rectUnion(origBBox);
+            } else {
+                clone->deleteNode();
+            }
+        } else if (el->freeErase(p0, p1, static_cast<Dim>(radius))) {
+            touchedList.push_back({el, nullptr, nextEl});
             dirty.rectUnion(origBBox);
         }
     }
     if (touchedList.empty()) return false;
 
-    m_doc->history->startAction(0);
+    const bool ownUndoAction = (m_undoGroupDepth <= 0);
+    if (ownUndoAction) {
+        m_doc->history->startAction(0);
+    }
     for (const auto& item : touchedList) {
         Element* s = item.orig;
+        Element* clone = item.clone;
         Element* nexts = item.next;
-        if (s->isPathElement() || s->isMultiStroke()) {
-            std::vector<Element*> subPaths = s->getEraseSubPaths();
+        if (clone) {
+            std::vector<Element*> subPaths = clone->getEraseSubPaths();
+            clone->deleteNode();
             m_page->removeStroke(s);
             for (Element* sub : subPaths) {
                 ++m_strokeSeq;
@@ -1512,7 +1969,9 @@ bool NativeCanvasSession::eraseFreeSegment(
             }
         }
     }
-    m_doc->history->endAction();
+    if (ownUndoAction) {
+        m_doc->history->endAction();
+    }
     sanitizeSelection();
     if (outDirtyBounds4 && dirty.isValid()) {
         Rect padded = dirty.pad(6.0f);
@@ -1984,6 +2443,7 @@ int NativeCanvasSession::pasteSelectionSvg(
 
     std::unique_ptr<SvgDocument> frag(SvgParser().parseFragment(svgFragment.data(), svgFragment.size()));
     if (!frag) return 0;
+    frag->boundsCalculator = m_boundsCalc.get();
 
     std::vector<SvgNode*> sourceNodes;
     if (frag->children().size() == 1 && frag->children().front()->type() == SvgNode::G) {
@@ -2324,6 +2784,7 @@ bool NativeCanvasSession::lockContentAsTemplate() {
     }
     if (!m_page->ruleNode) return false;
     m_page->ruleNode->removeClass("write-std-ruling");
+    m_page->ruleNode->removeClass("write-procedural-ruling");
     m_page->ruleNode->addClass("customruling");
     m_page->isCustomRuling = true;
     m_rulingStyle = RULING_CUSTOM_DESIGNER;
@@ -2339,6 +2800,7 @@ bool NativeCanvasSession::lockContentAsTemplate() {
         m_page->contentNode->removeChild(child);
         m_page->ruleNode->addChild(child);
     }
+    m_undoGroupDepth = 0;
     if (m_doc) {
         delete m_doc->history;
         m_doc->history = new UndoHistory;
@@ -2353,11 +2815,18 @@ bool NativeCanvasSession::lockContentAsTemplate() {
 bool NativeCanvasSession::unlockTemplateToContent() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_page || !m_page->ruleNode || !m_page->contentNode) return false;
+    if (m_rulingStyle != RULING_CUSTOM_DESIGNER && !hasCustomTemplateNodes()) {
+        return false;
+    }
     clearSelection();
 
     std::vector<SvgNode*> customNodes;
     for (SvgNode* child : m_page->ruleNode->children()) {
-        if (!child->hasClass("pagerect")) {
+        if (child &&
+            !child->hasClass("pagerect") &&
+            !child->hasClass("pagebg") &&
+            !child->hasClass("leftmargin") &&
+            !child->hasClass("write-procedural-rule")) {
             customNodes.push_back(child);
         }
     }
@@ -2375,6 +2844,7 @@ bool NativeCanvasSession::unlockTemplateToContent() {
         m_page->contentNode->addChild(node, firstContent);
         m_page->onAddStroke(static_cast<Element*>(node->ext()));
     }
+    m_undoGroupDepth = 0;
     if (m_doc) {
         delete m_doc->history;
         m_doc->history = new UndoHistory;
@@ -2392,7 +2862,12 @@ bool NativeCanvasSession::unlockTemplateToContent() {
 bool NativeCanvasSession::clearCustomTemplate() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_page) return false;
-    if (m_doc) {
+    const bool hadCustomNodes = hasCustomTemplateNodes();
+    if (m_rulingStyle == RULING_STANDARD && !hadCustomNodes) {
+        return false;
+    }
+    if (hadCustomNodes && m_doc) {
+        m_undoGroupDepth = 0;
         delete m_doc->history;
         m_doc->history = new UndoHistory;
     }
@@ -2515,15 +2990,26 @@ NativeCanvasSession::PageInfoSnapshot NativeCanvasSession::getPageInfoSnapshot()
     snap.ruleColorArgb = m_page ? static_cast<int>(m_page->props.ruleColor.argb()) : static_cast<int>(0xFF4A90E2);
     snap.strokeCount = m_page ? m_page->strokeCount() : 0;
     snap.rulingStyle = m_rulingStyle;
-    snap.hasCustomTemplateNodes = m_page && m_page->ruleNode && m_page->isCustomRuling &&
-        m_page->ruleNode->children().size() > 1;
+    snap.hasCustomTemplateNodes = hasCustomTemplateNodes();
     return snap;
 }
 
 bool NativeCanvasSession::hasCustomTemplateNodes() const {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (!m_page || !m_page->ruleNode) return false;
-    return m_page->isCustomRuling && m_page->ruleNode->children().size() > 1;
+    if (!m_page || !m_page->ruleNode || !m_page->isCustomRuling) return false;
+    if (m_rulingStyle != RULING_CUSTOM_DESIGNER || m_page->ruleNode->hasClass("write-procedural-ruling")) {
+        return false;
+    }
+    for (SvgNode* ch : m_page->ruleNode->children()) {
+        if (ch &&
+            !ch->hasClass("pagerect") &&
+            !ch->hasClass("pagebg") &&
+            !ch->hasClass("leftmargin") &&
+            !ch->hasClass("write-procedural-rule")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int NativeCanvasSession::paperColorArgb() const {
@@ -2548,6 +3034,10 @@ int NativeCanvasSession::strokeCount() const {
 
 bool NativeCanvasSession::undo() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (m_undoGroupDepth > 0) {
+        m_undoGroupDepth = 0;
+        if (m_doc && m_doc->history) m_doc->history->endAction();
+    }
     if (!m_doc || !m_doc->history || !m_doc->history->canUndo()) return false;
     const int prevW = m_width;
     const int prevH = m_height;
@@ -2581,6 +3071,10 @@ bool NativeCanvasSession::undo() {
 
 bool NativeCanvasSession::redo() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (m_undoGroupDepth > 0) {
+        m_undoGroupDepth = 0;
+        if (m_doc && m_doc->history) m_doc->history->endAction();
+    }
     if (!m_doc || !m_doc->history || !m_doc->history->canRedo()) return false;
     const int prevW = m_width;
     const int prevH = m_height;
@@ -2643,21 +3137,37 @@ static bool lockDesktopBitmapAndRender(
 
     const int w = env->GetIntField(bitmap, wField);
     const int h = env->GetIntField(bitmap, hField);
-    if (w <= 0 || h <= 0) return false;
+    if (w <= 0 || h <= 0) {
+        env->DeleteLocalRef(cls);
+        return false;
+    }
 
     auto pxArray = static_cast<jbyteArray>(env->GetObjectField(bitmap, pxField));
-    if (!pxArray) return false;
+    if (!pxArray) {
+        env->DeleteLocalRef(cls);
+        return false;
+    }
     const jsize expectedBytes = static_cast<jsize>(w) * static_cast<jsize>(h) * 4;
-    if (env->GetArrayLength(pxArray) < expectedBytes) return false;
+    if (env->GetArrayLength(pxArray) < expectedBytes) {
+        env->DeleteLocalRef(pxArray);
+        env->DeleteLocalRef(cls);
+        return false;
+    }
 
     jbyte* ptr = env->GetByteArrayElements(pxArray, nullptr);
-    if (!ptr) return false;
+    if (!ptr) {
+        env->DeleteLocalRef(pxArray);
+        env->DeleteLocalRef(cls);
+        return false;
+    }
     const bool ok = renderFn(reinterpret_cast<uint8_t*>(ptr), w, h);
     env->ReleaseByteArrayElements(pxArray, ptr, ok ? 0 : JNI_ABORT);
     if (ok && genField) {
         const jint gen = env->GetIntField(bitmap, genField);
         env->SetIntField(bitmap, genField, gen + 1);
     }
+    env->DeleteLocalRef(pxArray);
+    env->DeleteLocalRef(cls);
     return ok;
 }
 #endif
@@ -2785,19 +3295,53 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderTileToBitmap(
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
         return JNI_FALSE;
     }
-    bool ok = session->renderToPixels(
+    bool ok = session->renderTileScaledToPixels(
         reinterpret_cast<uint8_t*>(pixels),
         static_cast<int>(info.width),
         static_cast<int>(info.height),
         originX,
         originY,
+        1.0f,
         static_cast<int>(info.stride)
     );
     AndroidBitmap_unlockPixels(env, bitmap);
     return ok ? JNI_TRUE : JNI_FALSE;
 #else
     bool ok = orgwritenotes::lockDesktopBitmapAndRender(env, bitmap, [&](uint8_t* pixels, int w, int h) {
-        return session->renderToPixels(pixels, w, h, originX, originY);
+        return session->renderTileScaledToPixels(pixels, w, h, originX, originY, 1.0f);
+    });
+    return ok ? JNI_TRUE : JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_orgwritenotes_ink_WriteNativeBridge_nativeRenderTileScaled(
+    JNIEnv* env, jobject, jlong handle, jobject bitmap, jfloat originX, jfloat originY, jfloat scale
+) {
+    auto* session = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
+    if (!session || !bitmap || !(scale > 1e-4f)) return JNI_FALSE;
+#ifdef __ANDROID__
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.stride < info.width * 4) return JNI_FALSE;
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return JNI_FALSE;
+    }
+    bool ok = session->renderTileScaledToPixels(
+        reinterpret_cast<uint8_t*>(pixels),
+        static_cast<int>(info.width),
+        static_cast<int>(info.height),
+        originX,
+        originY,
+        scale,
+        static_cast<int>(info.stride)
+    );
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return ok ? JNI_TRUE : JNI_FALSE;
+#else
+    bool ok = orgwritenotes::lockDesktopBitmapAndRender(env, bitmap, [&](uint8_t* pixels, int w, int h) {
+        return session->renderTileScaledToPixels(pixels, w, h, originX, originY, scale);
     });
     return ok ? JNI_TRUE : JNI_FALSE;
 #endif
@@ -2940,6 +3484,30 @@ Java_com_orgwritenotes_ink_WriteNativeBridge_nativeEndStroke(
         }
     }
     return env->NewStringUTF(pathXml.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_orgwritenotes_ink_WriteNativeBridge_nativeCancelStroke(
+    JNIEnv*, jobject, jlong handle
+) {
+    auto* session = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
+    if (session) session->cancelStroke();
+}
+
+JNIEXPORT void JNICALL
+Java_com_orgwritenotes_ink_WriteNativeBridge_nativeBeginUndoGroup(
+    JNIEnv*, jobject, jlong handle
+) {
+    auto* session = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
+    if (session) session->beginUndoGroup();
+}
+
+JNIEXPORT void JNICALL
+Java_com_orgwritenotes_ink_WriteNativeBridge_nativeEndUndoGroup(
+    JNIEnv*, jobject, jlong handle
+) {
+    auto* session = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
+    if (session) session->endUndoGroup();
 }
 
 JNIEXPORT jboolean JNICALL
@@ -3481,7 +4049,18 @@ void wn_session_retain(int64_t handle) {
     if (auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle)) s->retain();
 }
 
+static std::mutex g_probeCacheMutex;
+static int64_t g_probeHandle = 0;
+static std::vector<uint8_t> g_probeBytes;
+
 void wn_session_destroy(int64_t handle) {
+    {
+        std::lock_guard<std::mutex> lk(g_probeCacheMutex);
+        if (g_probeHandle == handle) {
+            g_probeHandle = 0;
+            g_probeBytes.clear();
+        }
+    }
     if (auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle)) s->release();
 }
 
@@ -3493,9 +4072,27 @@ bool wn_session_load_svgz(int64_t handle, const uint8_t* bytes, int length) {
 int wn_session_export_svgz(int64_t handle, uint8_t* outBuf, int maxCapacity) {
     auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
     if (!s) return 0;
-    std::vector<uint8_t> bytes = s->exportSvgzBytes();
+    if (!outBuf || maxCapacity <= 0) {
+        std::vector<uint8_t> bytes = s->exportSvgzBytes();
+        const int sz = static_cast<int>(bytes.size());
+        std::lock_guard<std::mutex> lk(g_probeCacheMutex);
+        g_probeHandle = handle;
+        g_probeBytes = std::move(bytes);
+        return sz;
+    }
+    std::vector<uint8_t> bytes;
+    {
+        std::lock_guard<std::mutex> lk(g_probeCacheMutex);
+        if (g_probeHandle == handle && static_cast<int>(g_probeBytes.size()) <= maxCapacity) {
+            bytes = std::move(g_probeBytes);
+            g_probeHandle = 0;
+        }
+    }
+    if (bytes.empty()) {
+        bytes = s->exportSvgzBytes();
+    }
     const int sz = static_cast<int>(bytes.size());
-    if (outBuf && maxCapacity >= sz && sz > 0) {
+    if (maxCapacity >= sz && sz > 0) {
         std::memcpy(outBuf, bytes.data(), static_cast<size_t>(sz));
     }
     return sz;
@@ -3504,6 +4101,19 @@ int wn_session_export_svgz(int64_t handle, uint8_t* outBuf, int maxCapacity) {
 bool wn_session_render_rgba(int64_t handle, uint8_t* dstRgba, int width, int height, float originX, float originY) {
     auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
     return s && dstRgba && s->renderToPixels(dstRgba, width, height, originX, originY);
+}
+
+bool wn_session_render_tile_scaled_rgba(
+    int64_t handle,
+    uint8_t* dstRgba,
+    int width,
+    int height,
+    float originX,
+    float originY,
+    float scale
+) {
+    auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle);
+    return s && dstRgba && s->renderTileScaledToPixels(dstRgba, width, height, originX, originY, scale);
 }
 
 bool wn_session_render_dirty_rgba(
@@ -3580,6 +4190,12 @@ void wn_session_end_stroke(int64_t handle, int* outDimsAndDirty6) {
         outDimsAndDirty6[3] = static_cast<int>(std::floor(dirty[1]));
         outDimsAndDirty6[4] = static_cast<int>(std::ceil(dirty[2]));
         outDimsAndDirty6[5] = static_cast<int>(std::ceil(dirty[3]));
+    }
+}
+
+void wn_session_cancel_stroke(int64_t handle) {
+    if (auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle)) {
+        s->cancelStroke();
     }
 }
 
@@ -3929,6 +4545,18 @@ bool wn_session_set_template_image_opacity(int64_t handle, float opacity) {
 void wn_session_set_render_theme(int64_t handle, bool isDark, uint32_t darkBgArgb, uint32_t darkFgArgb) {
     if (auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle)) {
         s->setRenderTheme(isDark, darkBgArgb, darkFgArgb);
+    }
+}
+
+void wn_session_begin_undo_group(int64_t handle) {
+    if (auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle)) {
+        s->beginUndoGroup();
+    }
+}
+
+void wn_session_end_undo_group(int64_t handle) {
+    if (auto* s = reinterpret_cast<orgwritenotes::NativeCanvasSession*>(handle)) {
+        s->endUndoGroup();
     }
 }
 

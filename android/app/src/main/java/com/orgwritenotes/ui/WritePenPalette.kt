@@ -8,7 +8,7 @@ import com.orgwritenotes.ink.WritePenTip
 
 // Pen presets, saved favorite pens and the width/color palettes.
 
-internal data class SavedWritePenPreset(
+data class SavedWritePenPreset(
     val name: String,
     val colorArgb: Int,
     val widthPx: Float,

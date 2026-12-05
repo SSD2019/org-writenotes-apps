@@ -105,7 +105,7 @@ if(NOT IOS AND NOT ORGWRITENOTES_NO_JNI)
         )
     else()
         find_package(Threads REQUIRED)
-        if(DEFINED ENV{JAVA_HOME})
+        if(DEFINED ENV{JAVA_HOME} AND EXISTS "$ENV{JAVA_HOME}/include/jni.h")
             target_include_directories(
                 orgwritenotes_jni
                 PRIVATE
@@ -114,8 +114,33 @@ if(NOT IOS AND NOT ORGWRITENOTES_NO_JNI)
                 "$ENV{JAVA_HOME}/include/darwin"
             )
         else()
-            find_package(JNI REQUIRED)
-            target_include_directories(orgwritenotes_jni PRIVATE ${JNI_INCLUDE_DIRS})
+            find_package(JNI QUIET)
+            if(JNI_FOUND)
+                target_include_directories(orgwritenotes_jni PRIVATE ${JNI_INCLUDE_DIRS})
+            else()
+                file(GLOB _CANDIDATE_JDKS
+                    "/usr/lib/jvm/*"
+                    "$ENV{HOME}/.jdks/*"
+                    "$ENV{HOME}/.gradle/jdks/*"
+                )
+                set(_FOUND_JDK_INC "")
+                foreach(_JDK_DIR IN LISTS _CANDIDATE_JDKS)
+                    if(EXISTS "${_JDK_DIR}/include/jni.h")
+                        set(_FOUND_JDK_INC "${_JDK_DIR}/include")
+                        break()
+                    endif()
+                endforeach()
+                if(_FOUND_JDK_INC STREQUAL "")
+                    message(FATAL_ERROR "Could NOT find jni.h. Set JAVA_HOME to a valid JDK.")
+                endif()
+                target_include_directories(
+                    orgwritenotes_jni
+                    PRIVATE
+                    "${_FOUND_JDK_INC}"
+                    "${_FOUND_JDK_INC}/linux"
+                    "${_FOUND_JDK_INC}/darwin"
+                )
+            endif()
         endif()
         target_link_libraries(
             orgwritenotes_jni

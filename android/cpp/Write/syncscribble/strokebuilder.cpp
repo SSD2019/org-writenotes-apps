@@ -1,4 +1,6 @@
 #include "strokebuilder.h"
+#include <algorithm>
+#include <cmath>
 
 // removePoints() doesn't really work except for removing all points
 // what about post-processing filters?  StrokeBuilder saves list all the points it gets and feeds them to
@@ -271,6 +273,13 @@ void FilledStrokeBuilder::addPoint(const StrokePoint& pt)
     wscale = std::pow(wscale, 1.0/nscales);  // geometric mean seems to work well
 
   Dim w2 = pen.width*(1 - pen.wRatio*(1 - std::min(std::max(wscale, 0.0), 1.0)));
+  Dim tiltMag = std::hypot(pt.tiltX, pt.tiltY);
+  if(tiltMag > 1.6)
+    tiltMag *= M_PI / 180.0;
+  if(tiltMag > 0.05) {
+    Dim tiltBoost = 1.0 + (style == Flat ? 1.15 : 0.65) * std::clamp((tiltMag - 0.15) / 1.15, 0.0, 1.0);
+    w2 *= tiltBoost;
+  }
   // discard initial point for width fns that need two points to calculate
   if(widths.size() == 1 && (pen.hasFlag(ScribblePen::WIDTH_DIR) || pen.hasFlag(ScribblePen::WIDTH_SPEED)))
     widths.back() = w2;
@@ -449,7 +458,9 @@ Rect FilledStrokeBuilder::getDirty()
 void SimplifyFilter::addPoint(const StrokePoint& pt)
 {
   //simpPts++; origPts++;
-  if(!pts.empty() && std::abs(pts.front().pr - pt.pr) > threshPr) {
+  if(!pts.empty() &&
+     (std::abs(pts.front().pr - pt.pr) > threshPr ||
+      std::hypot(pts.front().tiltX - pt.tiltX, pts.front().tiltY - pt.tiltY) > 0.15)) {
     if(pts.size() > 2) {
       // this is the case that pts simplifies to just start and end (i.e. on previous run of simplifyRDP())
       next->removePoints(pts.size() - 1);

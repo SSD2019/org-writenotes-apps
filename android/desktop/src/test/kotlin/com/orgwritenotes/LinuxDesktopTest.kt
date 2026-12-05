@@ -176,9 +176,60 @@ class LinuxDesktopTest {
         val store = com.orgwritenotes.sync.OfflineStore(Context.instance, "test_linux_store.db")
         store.putKv("test_key", "hello_linux")
         assertEquals("hello_linux", store.getKv("test_key"))
+        store.pruneOrphanBlobs()
+        store.pruneSnapshotsLru(maxEntries = 10)
 
         val q = listOf("ink.commit" to "{\"fileName\":\"a.svgz\"}", "node.toggleTodo" to "{\"line\":4}")
         store.replaceQueue(q)
         assertEquals(q, store.loadQueue())
+    }
+
+    @Test
+    fun testDesktopColorParseAndTileRenderAndFreeEraseUndo() {
+        assertEquals(0xFF1E293B.toInt(), android.graphics.Color.parseColor("#1E293B"))
+        var threw = false
+        try {
+            android.graphics.Color.parseColor("not-a-color")
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Color.parseColor must throw IllegalArgumentException on invalid input", threw)
+
+        val handle = WriteNativeBridge.nativeCreateSession(800, 600, 0, 40)
+        assertTrue(handle != 0L)
+        try {
+            WriteNativeBridge.nativeSetPen(handle, 0xFF000000.toInt(), 3.0f, true, 1, false, false, 45f)
+            WriteNativeBridge.nativeBeginStroke(handle, 100f, 200f, 0.7f, 0.3f, 0f, 0.0)
+            for (i in 1..8) {
+                WriteNativeBridge.nativeMoveStroke(handle, 100f + i * 40f, 200f, 0.7f, 0.3f, 0f, i * 8.0)
+            }
+            val dims6 = IntArray(6)
+            WriteNativeBridge.nativeEndStroke(handle, dims6)
+
+            // Test nativeCancelStroke
+            WriteNativeBridge.nativeBeginStroke(handle, 50f, 50f, 0.5f, 0f, 0f, 100.0)
+            WriteNativeBridge.nativeCancelStroke(handle)
+            val pageInfo = IntArray(10)
+            WriteNativeBridge.nativeGetPageInfo(handle, pageInfo)
+            assertEquals("Canceled stroke must not be committed", 1, pageInfo[7])
+
+            // Test grouped free-segment erase + Undo
+            val dirty4 = FloatArray(4)
+            WriteNativeBridge.nativeBeginUndoGroup(handle)
+            val erased = WriteNativeBridge.nativeEraseSegmentDirty(handle, 260f, 160f, 260f, 240f, 16f, 2, dirty4)
+            WriteNativeBridge.nativeEndUndoGroup(handle)
+            assertTrue("Free-segment eraser should split stroke", erased)
+
+            val undoDims = IntArray(2)
+            assertTrue(WriteNativeBridge.nativeUndo(handle, undoDims))
+            WriteNativeBridge.nativeGetPageInfo(handle, pageInfo)
+            assertEquals("Undo after free-segment erase must restore single original stroke", 1, pageInfo[7])
+
+            // Test nativeRenderTileScaled at (0, 0)
+            val tileBmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+            assertTrue(WriteNativeBridge.nativeRenderTileScaled(handle, tileBmp, 0f, 0f, 2.0f))
+        } finally {
+            WriteNativeBridge.nativeDestroySession(handle)
+        }
     }
 }

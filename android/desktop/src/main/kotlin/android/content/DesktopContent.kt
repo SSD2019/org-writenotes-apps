@@ -16,8 +16,36 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
+
+class DisplayMetrics(
+    @JvmField var density: Float = 1.0f,
+    @JvmField var densityDpi: Int = 160
+)
+
+class Resources(
+    val displayMetrics: DisplayMetrics = DisplayMetrics()
+)
+
+private fun ensurePrivateDir(dir: File): File {
+    if (!dir.exists()) {
+        dir.mkdirs()
+    }
+    runCatching {
+        Files.setPosixFilePermissions(dir.toPath(), PosixFilePermissions.fromString("rwx------"))
+    }.onFailure {
+        dir.setReadable(false, false)
+        dir.setWritable(false, false)
+        dir.setExecutable(false, false)
+        dir.setReadable(true, true)
+        dir.setWritable(true, true)
+        dir.setExecutable(true, true)
+    }
+    return dir
+}
 
 open class Context {
     companion object {
@@ -27,22 +55,30 @@ open class Context {
     }
 
     private val userHome = System.getProperty("user.home", ".")
-    private val dataRoot: File = File(
-        System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() } ?: "$userHome/.local/share",
-        "org-writenotes"
-    ).apply { mkdirs() }
+    private val dataRoot: File = ensurePrivateDir(
+        File(
+            System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() } ?: "$userHome/.local/share",
+            "org-writenotes"
+        )
+    )
 
-    private val cacheRoot: File = File(
-        System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() } ?: "$userHome/.cache",
-        "org-writenotes"
-    ).apply { mkdirs() }
+    private val cacheRoot: File = ensurePrivateDir(
+        File(
+            System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() } ?: "$userHome/.cache",
+            "org-writenotes"
+        )
+    )
 
-    private val configRoot: File = File(
-        System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() } ?: "$userHome/.config",
-        "org-writenotes"
-    ).apply { mkdirs() }
+    private val configRoot: File = ensurePrivateDir(
+        File(
+            System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() } ?: "$userHome/.config",
+            "org-writenotes"
+        )
+    )
 
     private val prefsMap = ConcurrentHashMap<String, SharedPreferences>()
+
+    open val resources: Resources = Resources()
 
     open val filesDir: File
         get() = dataRoot
@@ -65,8 +101,7 @@ open class Context {
 
     open fun getExternalFilesDir(type: String?): File? {
         val dir = if (type.isNullOrEmpty()) dataRoot else File(dataRoot, type)
-        dir.mkdirs()
-        return dir
+        return ensurePrivateDir(dir)
     }
 
     open fun getSystemService(name: String): Any? {
@@ -132,7 +167,7 @@ class DesktopSharedPreferences(private val backingFile: File) : SharedPreference
     @Synchronized
     internal fun saveToDisk() {
         try {
-            backingFile.parentFile?.mkdirs()
+            backingFile.parentFile?.let { ensurePrivateDir(it) }
             val json = JSONObject()
             for ((k, v) in map) {
                 when (v) {
@@ -145,6 +180,9 @@ class DesktopSharedPreferences(private val backingFile: File) : SharedPreference
                 }
             }
             backingFile.writeText(json.toString(2), Charsets.UTF_8)
+            runCatching {
+                Files.setPosixFilePermissions(backingFile.toPath(), PosixFilePermissions.fromString("rw-------"))
+            }
         } catch (_: Exception) {
         }
     }

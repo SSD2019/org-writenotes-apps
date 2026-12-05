@@ -6,7 +6,7 @@ import CoreGraphics
 public struct ApplePencilPhysics {
 
     /// Converts UIKit `altitudeAngle` (0 = flat, pi/2 = perpendicular) and `azimuthUnitVector`
-    /// into `(tiltX, tiltY)` in degrees `[-90, 90]` for the C++ Write engine.
+    /// into `(tiltX, tiltY)` in degrees `[-90, 90]`.
     public static func computeTiltDegrees(
         altitudeRad: CGFloat,
         azimuthDx: CGFloat,
@@ -16,6 +16,21 @@ public struct ApplePencilPhysics {
         let zenithDeg = Float((CGFloat.pi / 2.0 - clampedAlt) * 180.0 / CGFloat.pi)
         let tx = max(-90.0, min(90.0, zenithDeg * Float(azimuthDx)))
         let ty = max(-90.0, min(90.0, zenithDeg * Float(azimuthDy)))
+        return (tx, ty)
+    }
+
+    /// Converts UIKit `altitudeAngle` and `azimuthUnitVector` into `(tiltX, tiltY)` in radians `[-pi/2, pi/2]`
+    /// matching the canonical C++ Write engine C-ABI contract.
+    public static func computeTiltRadians(
+        altitudeRad: CGFloat,
+        azimuthDx: CGFloat,
+        azimuthDy: CGFloat
+    ) -> (tiltX: Float, tiltY: Float) {
+        let clampedAlt = max(0.0, min(CGFloat.pi / 2.0, altitudeRad))
+        let zenithRad = Float(CGFloat.pi / 2.0 - clampedAlt)
+        let halfPi = Float.pi / 2.0
+        let tx = max(-halfPi, min(halfPi, zenithRad * Float(azimuthDx)))
+        let ty = max(-halfPi, min(halfPi, zenithRad * Float(azimuthDy)))
         return (tx, ty)
     }
 

@@ -7,6 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -16,6 +18,7 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -45,6 +48,8 @@ fun WriteZoomedEditorOverlay(
     block: OrgBlock.InkCanvasBlock,
     syncClient: EmacsSyncClient,
     sourceInlineView: WriteCanvasBlockView? = null,
+    toolState: StylusToolState = rememberStylusToolState(),
+    uiState: TabletUiState? = null,
     onCloseZoom: (updatedWidth: Int, updatedHeight: Int) -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
@@ -55,27 +60,25 @@ fun WriteZoomedEditorOverlay(
     val bgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkBgArgb() }
     val fgArgb = remember(emacsTheme) { emacsTheme.resolvedDarkFgArgb() }
 
-    var activeMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.PEN) }
-    var lastEraserMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.ERASER) }
-    var lastSelectMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.SELECT_LASSO) }
-    var lastInsertSpaceMode by remember(block.blockId, block.fileName) { mutableStateOf(StylusToolMode.INSERT_SPACE_RULED) }
-
-    var showPenToolbar by remember(block.blockId, block.fileName) { mutableStateOf(true) }
-    var selectedColor by remember(block.blockId, block.fileName) {
-        mutableStateOf(if (isEInk) 0xFF000000.toInt() else 0xFF1E293B.toInt())
-    }
-    var selectedWidth by remember(block.blockId, block.fileName) { mutableStateOf(2.6f) }
-    var selectedPenTip by remember(block.blockId, block.fileName) { mutableStateOf(WritePenTip.ROUND) }
-    var chiselAngle by remember(block.blockId, block.fileName) { mutableStateOf(45f) }
-    var pressureEnabled by remember(block.blockId, block.fileName) { mutableStateOf(true) }
-    var snapToGrid by remember(block.blockId, block.fileName) { mutableStateOf(false) }
-    var lineDrawing by remember(block.blockId, block.fileName) { mutableStateOf(false) }
+    val activeMode = toolState.activeMode
+    val lastEraserMode = toolState.lastEraserMode
+    val lastSelectMode = toolState.lastSelectMode
+    val lastInsertSpaceMode = toolState.lastInsertSpaceMode
+    val showPenToolbar = toolState.showPenToolbar
+    val selectedColor = toolState.selectedColor
+    val selectedWidth = toolState.selectedWidth
+    val selectedPenTip = toolState.selectedPenTip
+    val chiselAngle = toolState.chiselAngle
+    val pressureEnabled = toolState.pressureEnabled
+    val snapToGrid = toolState.snapToGrid
+    val lineDrawing = toolState.lineDrawing
     var singleTouchPan by remember(block.blockId, block.fileName) { mutableStateOf(true) }
 
     var showPageSetupDialog by remember(block.blockId, block.fileName) { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember(block.blockId, block.fileName) { mutableStateOf(false) }
     var showOcrDialog by remember(block.blockId, block.fileName) { mutableStateOf(false) }
     var ocrDraftText by remember(block.blockId, block.fileName) { mutableStateOf("") }
+    var ocrSelectionSvgXml by remember(block.blockId, block.fileName) { mutableStateOf("") }
     var splitTarget by remember(block.blockId, block.fileName) { mutableStateOf<SplitTarget?>(null) }
 
     var selectionState by remember(block.blockId, block.fileName) { mutableStateOf(WriteSelectionState()) }
@@ -146,6 +149,35 @@ fun WriteZoomedEditorOverlay(
         onCloseZoom(pageSetup.width, pageSetup.height)
     }
 
+    val latestCloseZoom by rememberUpdatedState(closeZoomWithAdopt)
+    val anyModalOpen = showOcrDialog || showPageSetupDialog || showDeleteConfirmDialog
+    SideEffect {
+        uiState?.activeZoomedCanvasView = canvasViewRef
+        uiState?.isZoomedModalOpen = anyModalOpen
+        uiState?.onCloseZoomOverlay = { latestCloseZoom() }
+    }
+    DisposableEffect(uiState, block.blockId, block.fileName) {
+        onDispose {
+            uiState?.activeZoomedCanvasView = null
+            uiState?.isZoomedModalOpen = false
+            uiState?.onCloseZoomOverlay = null
+        }
+    }
+
+    LaunchedEffect(
+        canvasViewRef,
+        activeMode,
+        selectedColor,
+        selectedWidth,
+        selectedPenTip,
+        pressureEnabled,
+        snapToGrid,
+        lineDrawing,
+        chiselAngle
+    ) {
+        canvasViewRef?.let { toolState.applyToCanvas(it) }
+    }
+
     BackHandler {
         closeZoomWithAdopt()
     }
@@ -157,23 +189,8 @@ fun WriteZoomedEditorOverlay(
     ) {
         val applyToolMode: (StylusToolMode, Int, Float, WritePenTip, StylusToolMode?, StylusToolMode?, StylusToolMode?) -> Unit =
             { newMode, newColor, newWidth, newTip, eraseDef, selectDef, insDef ->
-                activeMode = newMode
-                selectedColor = newColor
-                selectedWidth = newWidth
-                selectedPenTip = newTip
-                if (eraseDef != null) lastEraserMode = eraseDef
-                if (selectDef != null) lastSelectMode = selectDef
-                if (insDef != null) lastInsertSpaceMode = insDef
-                canvasViewRef?.configureTool(
-                    newMode,
-                    newColor,
-                    newWidth,
-                    newTip,
-                    pressureEnabled,
-                    snapToGrid,
-                    lineDrawing,
-                    chiselAngle
-                )
+                toolState.selectToolMode(newMode, newColor, newWidth, newTip, eraseDef, selectDef, insDef)
+                canvasViewRef?.let { toolState.applyToCanvas(it) }
             }
         RadialPenMenuHost(
             accepts = { it === canvasViewRef },
@@ -183,6 +200,7 @@ fun WriteZoomedEditorOverlay(
             selectedPenTip = selectedPenTip,
             lastEraserMode = lastEraserMode,
             lastSelectMode = lastSelectMode,
+            customPensOverride = toolState.customPens,
             onSelectToolMode = applyToolMode
         )
         val dock = UiPrefs.toolbarDock
@@ -209,30 +227,12 @@ fun WriteZoomedEditorOverlay(
                 pressureEnabled = pressureEnabled,
                 chiselAngle = chiselAngle,
                 onTogglePressure = {
-                    pressureEnabled = !pressureEnabled
-                    canvasViewRef?.configureTool(
-                        activeMode,
-                        selectedColor,
-                        selectedWidth,
-                        selectedPenTip,
-                        pressureEnabled,
-                        snapToGrid,
-                        lineDrawing,
-                        chiselAngle
-                    )
+                    toolState.togglePressure()
+                    canvasViewRef?.let { toolState.applyToCanvas(it) }
                 },
                 onChangeChiselAngle = { newAngle ->
-                    chiselAngle = newAngle
-                    canvasViewRef?.configureTool(
-                        activeMode,
-                        selectedColor,
-                        selectedWidth,
-                        selectedPenTip,
-                        pressureEnabled,
-                        snapToGrid,
-                        lineDrawing,
-                        newAngle
-                    )
+                    toolState.updateChiselAngle(newAngle)
+                    canvasViewRef?.let { toolState.applyToCanvas(it) }
                 },
                 onInsertImage = {
                     imagePickerLauncher.launch("image/*")
@@ -241,30 +241,12 @@ fun WriteZoomedEditorOverlay(
                     canvasViewRef?.deleteSelectedStrokes()
                 },
                 onToggleSnapToGrid = {
-                    snapToGrid = !snapToGrid
-                    canvasViewRef?.configureTool(
-                        activeMode,
-                        selectedColor,
-                        selectedWidth,
-                        selectedPenTip,
-                        pressureEnabled,
-                        snapToGrid,
-                        lineDrawing,
-                        chiselAngle
-                    )
+                    toolState.toggleSnapToGrid()
+                    canvasViewRef?.let { toolState.applyToCanvas(it) }
                 },
                 onToggleLineDrawing = {
-                    lineDrawing = !lineDrawing
-                    canvasViewRef?.configureTool(
-                        activeMode,
-                        selectedColor,
-                        selectedWidth,
-                        selectedPenTip,
-                        pressureEnabled,
-                        snapToGrid,
-                        lineDrawing,
-                        chiselAngle
-                    )
+                    toolState.toggleLineDrawing()
+                    canvasViewRef?.let { toolState.applyToCanvas(it) }
                 },
                 onPasteClipboard = {
                     canvasViewRef?.pasteClipboardStrokes()
@@ -273,7 +255,7 @@ fun WriteZoomedEditorOverlay(
                     closeZoomWithAdopt()
                 },
                 onSelectToolMode = applyToolMode,
-                onTogglePenToolbar = { showPenToolbar = !showPenToolbar },
+                onTogglePenToolbar = { toolState.togglePenToolbar() },
                 onSelectAllStrokes = { canvasViewRef?.selectAllStrokes() },
                 onApplyStyleToSelection = { canvasViewRef?.applyCurrentStyleToSelection() },
                 onUndo = { canvasViewRef?.performUndo() },
@@ -285,7 +267,10 @@ fun WriteZoomedEditorOverlay(
                 onDeleteImage = { showDeleteConfirmDialog = true },
                 isDarkCanvasTheme = effectiveDark,
                 onToggleDarkCanvasTheme = if (isEInk) null else ({ syncClient.toggleCanvasDarkMode() }),
-                connectionState = connectionState
+                connectionState = connectionState,
+                activeCanvasView = canvasViewRef,
+                customPensOverride = toolState.customPens,
+                onUpdateCustomPens = { toolState.updateCustomPens(it) }
             )
         }
         if (dock == ToolbarDock.TOP) toolbar()
@@ -402,6 +387,7 @@ fun WriteZoomedEditorOverlay(
                     onTargetChange = { splitTarget = it },
                     onClose = { splitTarget = null },
                     syncClient = syncClient,
+                    toolState = toolState,
                     modifier = Modifier
                         .align(if (leftHanded) Alignment.CenterStart else Alignment.CenterEnd)
                         .fillMaxHeight()
@@ -440,13 +426,18 @@ fun WriteZoomedEditorOverlay(
                         val cv = canvasViewRef
                         if (cv != null) {
                             scope.launch {
-                                ocrDraftText = withContext(Dispatchers.Default) { cv.recognizeSelectionOcr() }
+                                val (instantText, selSvg) = withContext(Dispatchers.Default) {
+                                    cv.recognizeSelectionOcr() to cv.copySelectionSvgXml()
+                                }
+                                ocrDraftText = instantText
+                                ocrSelectionSvgXml = selSvg
                                 showOcrDialog = true
                             }
                         }
                     },
                     onDelete = { canvasViewRef?.deleteSelectedStrokes() },
                     onClearSelection = { canvasViewRef?.clearSelection() },
+                    activeCanvasView = canvasViewRef,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 12.dp)
@@ -510,22 +501,25 @@ fun WriteZoomedEditorOverlay(
                 }
             }
 
-            // B2: Canvas Minimap / Viewport navigator
+            // B2: Canvas Minimap / Viewport navigator (aspect-accurate + interactive tap/drag-to-pan)
             canvasViewRef?.takeIf { showMinimap }?.let { cv ->
                 // Read viewportTick so panning/zooming live-updates the minimap indicator.
                 @Suppress("UNUSED_VARIABLE")
                 val tick = viewportTick
+                val mapAspect = (pageSetup.width.toFloat() / pageSetup.height.coerceAtLeast(100).toFloat()).coerceIn(0.45f, 2.5f)
+                val mapWidthDp = if (mapAspect >= 1f) 126.dp else (126f * mapAspect).dp.coerceAtLeast(52.dp)
+                val mapHeightDp = if (mapAspect >= 1f) (126f / mapAspect).dp.coerceAtLeast(50.dp) else 126.dp
+
                 Box(
                     modifier = Modifier
                         .align(if (leftHanded) Alignment.BottomStart else Alignment.BottomEnd)
                         .padding(12.dp)
                         .trackWindowRect(overlayRects, "minimap")
-                        .size(width = 110.dp, height = 75.dp)
+                        .size(width = mapWidthDp, height = mapHeightDp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isEInk) Color.White else Color(0xCC0F172A))
                         .border(1.dp, if (isEInk) Color.Black else Color(0xFF38BDF8), RoundedCornerShape(8.dp))
                 ) {
-                    val mapAspect = (pageSetup.width.toFloat() / pageSetup.height.coerceAtLeast(100).toFloat()).coerceIn(0.5f, 2.5f)
                     val vpLeftNorm = (-cv.panOffsetX / (pageSetup.width * cv.zoomScale)).coerceIn(0f, 1f)
                     val vpTopNorm = (-cv.panOffsetY / (pageSetup.height * cv.zoomScale)).coerceIn(0f, 1f)
                     val vpWNorm = (cv.width / (pageSetup.width * cv.zoomScale).coerceAtLeast(1f)).coerceIn(0.05f, 1f)
@@ -537,6 +531,33 @@ fun WriteZoomedEditorOverlay(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(4.dp)
+                            .pointerInput(cv, pageSetup.width, pageSetup.height) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    if (size.width > 0 && size.height > 0) {
+                                        cv.panToNormalizedPageCenter(
+                                            down.position.x / size.width.toFloat(),
+                                            down.position.y / size.height.toFloat()
+                                        )
+                                    }
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) {
+                                            ch.consume()
+                                            break
+                                        }
+                                        ch.consume()
+                                        if (size.width > 0 && size.height > 0) {
+                                            cv.panToNormalizedPageCenter(
+                                                ch.position.x / size.width.toFloat(),
+                                                ch.position.y / size.height.toFloat()
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                     ) {
                         // Canvas outline
                         Box(
@@ -604,86 +625,13 @@ fun WriteZoomedEditorOverlay(
     }
 
     if (showOcrDialog) {
-        AlertDialog(
-            onDismissRequest = { showOcrDialog = false },
-            title = {
-                Text(
-                    text = "Handwriting OCR — Convert Selection to Org Text",
-                    color = if (isEInk) Color.Black else Color(0xFFF1F5F9),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Review or edit the recognized text before inserting into your Org node:",
-                        color = if (isEInk) Color(0xFF334155) else Color(0xFF94A3B8),
-                        fontSize = 12.sp
-                    )
-                    OutlinedTextField(
-                        value = ocrDraftText,
-                        onValueChange = { ocrDraftText = it },
-                        label = { Text("Recognized Text") },
-                        minLines = 3,
-                        maxLines = 6,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    // E3: drawn "[ ]" -> checklist item; plain-text maths -> LaTeX
-                    val drawnCheckbox = com.orgwritenotes.ink.OcrSmartInsert.parseCheckbox(ocrDraftText)
-                    if (drawnCheckbox != null) {
-                        OutlinedButton(
-                            onClick = {
-                                syncClient.insertOcrText(nodeId, drawnCheckbox.text, "checklist", block.fileName)
-                                showOcrDialog = false
-                            }
-                        ) {
-                            Text("Checkbox detected: add \"${drawnCheckbox.text}\" as checklist item", fontSize = 12.sp)
-                        }
-                    } else if (com.orgwritenotes.ink.OcrSmartInsert.looksLikeMath(ocrDraftText)) {
-                        val latex = com.orgwritenotes.ink.OcrSmartInsert.toLatexParagraph(ocrDraftText)
-                        OutlinedButton(
-                            onClick = {
-                                syncClient.insertOcrText(nodeId, latex, "paragraph", block.fileName)
-                                showOcrDialog = false
-                            }
-                        ) {
-                            Text("Math detected: insert $latex", fontSize = 12.sp)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            if (ocrDraftText.isNotBlank()) {
-                                syncClient.insertOcrText(nodeId, ocrDraftText.trim(), "checklist", block.fileName)
-                            }
-                            showOcrDialog = false
-                        }
-                    ) {
-                        Text("Insert as Checklist", fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = {
-                            if (ocrDraftText.isNotBlank()) {
-                                syncClient.insertOcrText(nodeId, ocrDraftText.trim(), "paragraph", block.fileName)
-                            }
-                            showOcrDialog = false
-                        }
-                    ) {
-                        Text("Insert as Paragraph", fontSize = 12.sp)
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showOcrDialog = false }) {
-                    Text("Cancel", color = if (isEInk) Color.Black else Color(0xFF94A3B8))
-                }
-            },
-            containerColor = if (isEInk) Color.White else Color(0xFF1E293B),
-            shape = RoundedCornerShape(12.dp)
+        OcrConversionDialog(
+            nodeId = nodeId,
+            fileName = block.fileName,
+            initialText = ocrDraftText,
+            svgXml = ocrSelectionSvgXml,
+            syncClient = syncClient,
+            onDismiss = { showOcrDialog = false }
         )
     }
 

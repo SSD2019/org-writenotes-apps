@@ -22,6 +22,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -33,7 +34,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -67,8 +71,7 @@ fun <T : View> AndroidView(
     val focusRequester = remember { FocusRequester() }
     var downTimeMs by remember { mutableStateOf(0L) }
     var isHovering by remember { mutableStateOf(false) }
-    var spacePanHeld by remember { mutableStateOf(false) }
-    var ctrlHeldState by remember { mutableStateOf(false) }
+    var spaceKeyHeld by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         LinuxStylusBridge.ensureInitialized()
@@ -88,6 +91,11 @@ fun <T : View> AndroidView(
     Box(
         modifier = modifier
             .focusRequester(focusRequester)
+            .onFocusChanged { focusState ->
+                if (!focusState.isFocused) {
+                    spaceKeyHeld = false
+                }
+            }
             .focusable()
             .onGloballyPositioned { coords ->
                 val pos = coords.positionInWindow()
@@ -97,9 +105,8 @@ fun <T : View> AndroidView(
             }
             .onPreviewKeyEvent { composeKey ->
                 val isDown = composeKey.type == KeyEventType.KeyDown
-                ctrlHeldState = composeKey.isCtrlPressed || composeKey.isMetaPressed
                 if (composeKey.key == Key.Spacebar) {
-                    spacePanHeld = isDown
+                    spaceKeyHeld = isDown && !composeKey.isCtrlPressed && !composeKey.isAltPressed && !composeKey.isMetaPressed
                 }
                 if (isDown) {
                     val mappedCode = mapComposeKeyToAndroidKeyCode(composeKey.key)
@@ -121,6 +128,15 @@ fun <T : View> AndroidView(
                 }
             }
             .pointerInput(view) {
+                fun PointerInputChange.toRawPointer(): LinuxStylusBridge.RawPointerInput =
+                    LinuxStylusBridge.RawPointerInput(
+                        id = id.value.toInt(),
+                        x = position.x,
+                        y = position.y,
+                        pressure = pressure,
+                        composePointerType = mapPointerType(type)
+                    )
+
                 awaitPointerEventScope {
                     var spacePanActive = false
 
@@ -130,29 +146,34 @@ fun <T : View> AndroidView(
                         val changes = event.changes
                         if (changes.isEmpty()) continue
 
-                        // Handle Desktop Mouse Wheel / Trackpad two-finger scroll & Ctrl+Wheel zoom
+                        // Handle Desktop Mouse Wheel / Trackpad scroll & Ctrl+Wheel zoom ONLY in zoomed mode.
+                        // In inline mode (!view.isZoomedMode), leave Scroll unconsumed so LazyColumn scrolls smoothly!
                         if (event.type == PointerEventType.Scroll) {
-                            val first = changes.first()
-                            val scrollDelta = first.scrollDelta
-                            if (view is WriteCanvasBlockView) {
-                                if (ctrlHeldState) {
+                            if (view is WriteCanvasBlockView && view.isZoomedMode) {
+                                val first = changes.first()
+                                val scrollDelta = first.scrollDelta
+                                val isCtrlOrMeta = event.keyboardModifiers.isCtrlPressed ||
+                                    event.keyboardModifiers.isMetaPressed
+                                if (isCtrlOrMeta) {
                                     val factor = if (scrollDelta.y < 0f) 1.12f else 0.89f
                                     view.zoomBy(factor)
                                 } else {
                                     val dir = if (scrollDelta.y > 0f) 1 else -1
                                     view.pageScrollVertical(dir)
                                 }
+                                changes.forEach { it.consume() }
                             }
-                            changes.forEach { it.consume() }
                             continue
                         }
 
                         val pressedChanges = changes.filter { it.pressed }
                         val anyPressed = pressedChanges.isNotEmpty()
                         val wasAnyPressed = changes.any { it.previousPressed }
+                        val hasModifiers = event.keyboardModifiers.isCtrlPressed ||
+                            event.keyboardModifiers.isMetaPressed
 
                         // Space + drag pans the canvas on Desktop via FINGER tool in zoomed mode
-                        if (spacePanHeld && (anyPressed || wasAnyPressed)) {
+                        if (spaceKeyHeld && !hasModifiers && view is WriteCanvasBlockView && view.isZoomedMode && (anyPressed || wasAnyPressed)) {
                             val active = if (anyPressed) pressedChanges else changes
                             val p = active.first().position
                             val rawFinger = listOf(
@@ -193,45 +214,16 @@ fun <T : View> AndroidView(
                         val secondaryPressed = event.buttons.isSecondaryPressed
                         val tertiaryPressed = event.buttons.isTertiaryPressed
 
-                        // Convert active pointer changes to RawPointerInput
-                        val activeChanges = if (anyPressed) pressedChanges else changes
-                        val rawPointers = activeChanges.map { ch ->
-                            LinuxStylusBridge.RawPointerInput(
-                                id = ch.id.value.toInt(),
-                                x = ch.position.x,
-                                y = ch.position.y,
-                                pressure = ch.pressure,
-                                composePointerType = mapPointerType(ch.type)
-                            )
-                        }
-
-                        // Collect coalesced historical samples for ultra-smooth 240Hz+ stylus strokes
-                        val firstChange = activeChanges.first()
-                        val historicalBatches = if (firstChange.historical.isNotEmpty()) {
-                            firstChange.historical.map { hist ->
-                                hist.uptimeMillis to listOf(
-                                    LinuxStylusBridge.RawPointerInput(
-                                        id = firstChange.id.value.toInt(),
-                                        x = hist.position.x,
-                                        y = hist.position.y,
-                                        pressure = firstChange.pressure,
-                                        composePointerType = mapPointerType(firstChange.type)
-                                    )
-                                )
-                            }
-                        } else {
-                            emptyList()
-                        }
-
                         when {
                             !wasAnyPressed && anyPressed -> {
+                                val rawPressed = pressedChanges.map { it.toRawPointer() }
                                 if (isHovering) {
                                     isHovering = false
                                     val hoverExit = LinuxStylusBridge.buildMotionEvent(
                                         action = MotionEvent.ACTION_HOVER_EXIT,
                                         downTime = now,
                                         eventTime = now,
-                                        pointers = rawPointers
+                                        pointers = listOf(rawPressed.first())
                                     )
                                     view.onHoverEvent(hoverExit)
                                 }
@@ -241,56 +233,134 @@ fun <T : View> AndroidView(
                                     action = MotionEvent.ACTION_DOWN,
                                     downTime = downTimeMs,
                                     eventTime = now,
-                                    pointers = rawPointers,
+                                    pointers = listOf(rawPressed.first()),
                                     mouseSecondaryPressed = secondaryPressed,
                                     mouseTertiaryPressed = tertiaryPressed
                                 )
-                                view.onTouchEvent(downEv)
-                                changes.forEach { it.consume() }
-                            }
-
-                            wasAnyPressed && anyPressed -> {
-                                val newlyPressedIdx = activeChanges.indexOfFirst { it.pressed && !it.previousPressed }
-                                if (newlyPressedIdx > 0) {
+                                val handled = view.onTouchEvent(downEv)
+                                for (idx in 1 until rawPressed.size) {
                                     val ptrDownEv = LinuxStylusBridge.buildMotionEvent(
                                         action = MotionEvent.ACTION_POINTER_DOWN,
-                                        actionIndex = newlyPressedIdx,
+                                        actionIndex = idx,
                                         downTime = downTimeMs,
                                         eventTime = now,
-                                        pointers = rawPointers,
+                                        pointers = rawPressed.subList(0, idx + 1),
                                         mouseSecondaryPressed = secondaryPressed,
                                         mouseTertiaryPressed = tertiaryPressed
                                     )
                                     view.onTouchEvent(ptrDownEv)
+                                }
+                                if (handled || view !is WriteCanvasBlockView || view.isZoomedMode) {
+                                    changes.forEach { it.consume() }
+                                }
+                            }
+
+                            wasAnyPressed && anyPressed -> {
+                                // 1. Emit ACTION_POINTER_UP for any pointer that lifted while others remain pressed
+                                val justReleased = changes.filter { !it.pressed && it.previousPressed }
+                                val remainingRaw = pressedChanges.map { it.toRawPointer() }
+                                if (justReleased.isNotEmpty()) {
+                                    val working = remainingRaw.toMutableList()
+                                    val releasedRaw = justReleased.map { it.toRawPointer() }
+                                    working.addAll(releasedRaw)
+                                    for (rIdx in releasedRaw.indices.reversed()) {
+                                        val actionIdx = remainingRaw.size + rIdx
+                                        val ptrUpEv = LinuxStylusBridge.buildMotionEvent(
+                                            action = MotionEvent.ACTION_POINTER_UP,
+                                            actionIndex = actionIdx,
+                                            downTime = downTimeMs,
+                                            eventTime = now,
+                                            pointers = working.toList(),
+                                            mouseSecondaryPressed = secondaryPressed,
+                                            mouseTertiaryPressed = tertiaryPressed
+                                        )
+                                        view.onTouchEvent(ptrUpEv)
+                                        working.removeAt(actionIdx)
+                                    }
+                                }
+
+                                // 2. Emit ACTION_POINTER_DOWN for any newly added pointer(s)
+                                for (idx in pressedChanges.indices) {
+                                    val ch = pressedChanges[idx]
+                                    if (ch.pressed && !ch.previousPressed && pressedChanges.size >= 2) {
+                                        val ptrDownEv = LinuxStylusBridge.buildMotionEvent(
+                                            action = MotionEvent.ACTION_POINTER_DOWN,
+                                            actionIndex = idx,
+                                            downTime = downTimeMs,
+                                            eventTime = now,
+                                            pointers = remainingRaw,
+                                            mouseSecondaryPressed = secondaryPressed,
+                                            mouseTertiaryPressed = tertiaryPressed
+                                        )
+                                        view.onTouchEvent(ptrDownEv)
+                                    }
+                                }
+
+                                // 3. Collect coalesced historical samples and emit ACTION_MOVE
+                                val firstChange = pressedChanges.first()
+                                val historicalBatches = if (firstChange.historical.isNotEmpty()) {
+                                    firstChange.historical.map { hist ->
+                                        hist.uptimeMillis to listOf(
+                                            LinuxStylusBridge.RawPointerInput(
+                                                id = firstChange.id.value.toInt(),
+                                                x = hist.position.x,
+                                                y = hist.position.y,
+                                                pressure = firstChange.pressure,
+                                                composePointerType = mapPointerType(firstChange.type)
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    emptyList()
                                 }
 
                                 val moveEv = LinuxStylusBridge.buildMotionEvent(
                                     action = MotionEvent.ACTION_MOVE,
                                     downTime = downTimeMs,
                                     eventTime = now,
-                                    pointers = rawPointers,
+                                    pointers = remainingRaw,
                                     historicalBatches = historicalBatches,
                                     mouseSecondaryPressed = secondaryPressed,
                                     mouseTertiaryPressed = tertiaryPressed
                                 )
-                                view.onTouchEvent(moveEv)
-                                changes.forEach { it.consume() }
+                                if (view.onTouchEvent(moveEv) || view !is WriteCanvasBlockView || view.isZoomedMode) {
+                                    changes.forEach { it.consume() }
+                                }
                             }
 
                             wasAnyPressed && !anyPressed -> {
+                                val justReleased = changes.filter { !it.pressed && it.previousPressed }
+                                    .ifEmpty { changes }
+                                val releasedRaw = justReleased.map { it.toRawPointer() }.toMutableList()
+                                while (releasedRaw.size > 1) {
+                                    val lastIdx = releasedRaw.lastIndex
+                                    val ptrUpEv = LinuxStylusBridge.buildMotionEvent(
+                                        action = MotionEvent.ACTION_POINTER_UP,
+                                        actionIndex = lastIdx,
+                                        downTime = downTimeMs,
+                                        eventTime = now,
+                                        pointers = releasedRaw.toList(),
+                                        mouseSecondaryPressed = secondaryPressed,
+                                        mouseTertiaryPressed = tertiaryPressed
+                                    )
+                                    view.onTouchEvent(ptrUpEv)
+                                    releasedRaw.removeAt(lastIdx)
+                                }
                                 val upEv = LinuxStylusBridge.buildMotionEvent(
                                     action = MotionEvent.ACTION_UP,
                                     downTime = downTimeMs,
                                     eventTime = now,
-                                    pointers = rawPointers,
+                                    pointers = releasedRaw.toList(),
                                     mouseSecondaryPressed = secondaryPressed,
                                     mouseTertiaryPressed = tertiaryPressed
                                 )
-                                view.onTouchEvent(upEv)
-                                changes.forEach { it.consume() }
+                                if (view.onTouchEvent(upEv) || view !is WriteCanvasBlockView || view.isZoomedMode) {
+                                    changes.forEach { it.consume() }
+                                }
                             }
 
                             else -> {
+                                val rawPointers = changes.map { it.toRawPointer() }
                                 when (event.type) {
                                     PointerEventType.Enter -> {
                                         isHovering = true

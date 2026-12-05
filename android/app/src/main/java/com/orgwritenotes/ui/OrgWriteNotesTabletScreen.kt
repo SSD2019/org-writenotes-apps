@@ -10,6 +10,8 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,9 +54,9 @@ fun OrgWriteNotesTabletScreen(
     val activeSnapshot by syncClient.activeSnapshot.collectAsState()
     val remoteZoomedTarget by syncClient.zoomedInkBlockTarget.collectAsState()
     val conflictedFiles by syncClient.conflictedFiles.collectAsState()
-    SideEffect { syncConflictCount.intValue = conflictedFiles.size }
 
     val ui = remember(syncClient) { TabletUiState(syncClient) }
+    val toolState = rememberStylusToolState()
     val context = LocalContext.current
     val focusMode = UiPrefs.focusMode
     val leftHanded = UiPrefs.leftHanded
@@ -169,6 +171,7 @@ fun OrgWriteNotesTabletScreen(
             syncClient = syncClient,
             ui = ui,
             connectionState = connectionState,
+            conflictCount = conflictedFiles.size,
             activeNodeId = activeSnapshot?.nodeId,
             docked = docked,
             focusMode = focusMode,
@@ -186,7 +189,12 @@ fun OrgWriteNotesTabletScreen(
             // 1. Docked sidebar or focus-mode rail; on the right in left-handed mode.
             val sideChrome: @Composable () -> Unit = {
                 if (focusMode) {
-                    FocusRail(ui = ui, connectionState = connectionState, onExitFocus = toggleFocusMode)
+                    FocusRail(
+                        ui = ui,
+                        connectionState = connectionState,
+                        conflictCount = conflictedFiles.size,
+                        onExitFocus = toggleFocusMode
+                    )
                 } else if (isPinned) {
                     Box(modifier = Modifier.width(sidebarWidth).fillMaxHeight()) {
                         sidebarContent(true)
@@ -221,6 +229,7 @@ fun OrgWriteNotesTabletScreen(
                         syncClient = syncClient,
                         isPinned = isPinned || focusMode,
                         connectionState = connectionState,
+                        toolState = toolState,
                         onOpenRecentNodes = { ui.isDrawerOpen = true },
                         onZoomInkBlock = { fileName, sourceView ->
                             syncClient.flushPendingInkCommits()
@@ -308,6 +317,8 @@ fun OrgWriteNotesTabletScreen(
                 block = zoomedBlock,
                 syncClient = syncClient,
                 sourceInlineView = ui.zoomedSourceView,
+                toolState = toolState,
+                uiState = ui,
                 onCloseZoom = { _, _ ->
                     syncClient.flushPendingInkCommits()
                     ui.zoomedSourceView = null
@@ -373,16 +384,23 @@ fun OrgWriteNotesTabletScreen(
             actions = paletteActions,
             headings = bufferOutline + summaries + agendaNodes + paletteSearchNodes,
             onRemoteSearch = { syncClient.searchNodesForPalette(it) },
-            onPickHeading = { syncClient.fetchNode(it.nodeId) },
+            onPickHeading = {
+                ui.zoomedInkBlockFileName = null
+                syncClient.fetchNode(it.nodeId)
+            },
             onDismiss = { ui.showCommandPalette = false }
         )
     }
 
     if (ui.showNewNodeDialog) {
         var newTitle by remember { mutableStateOf("") }
-        var newTodo by remember { mutableStateOf("TODO") }
+        var newTodo by remember { mutableStateOf<String?>(null) }
         var newMode by remember { mutableStateOf("child") }
         var includeBlankSketch by remember { mutableStateOf(false) }
+        val availableTodoKeywords = remember(activeSnapshot?.header?.todoKeywordsAll) {
+            val fromBuffer = activeSnapshot?.header?.todoKeywordsAll?.filter { it.isNotBlank() }.orEmpty()
+            if (fromBuffer.isNotEmpty()) fromBuffer else listOf("TODO", "NEXT", "DONE")
+        }
         AlertDialog(
             onDismissRequest = { ui.showNewNodeDialog = false },
             title = { Text("Create New Org Heading / Quick Capture", color = if (isEInk) Color.Black else Color.White) },
@@ -405,9 +423,17 @@ fun OrgWriteNotesTabletScreen(
                             )
                         }
                     }
-                    Text("TODO State:", color = if (isEInk) Color.Black else Color(0xFF94A3B8), fontSize = 12.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("TODO", "NEXT", "IDEA").forEach { kw ->
+                    Text("Heading State:", color = if (isEInk) Color.Black else Color(0xFF94A3B8), fontSize = 12.sp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        FilterChip(
+                            selected = newTodo == null,
+                            onClick = { newTodo = null },
+                            label = { Text("Plain Note") }
+                        )
+                        availableTodoKeywords.forEach { kw ->
                             FilterChip(
                                 selected = newTodo == kw,
                                 onClick = { newTodo = kw },
@@ -462,6 +488,7 @@ private fun ScopedSidebarHost(
     syncClient: EmacsSyncClient,
     ui: TabletUiState,
     connectionState: ConnectionState,
+    conflictCount: Int,
     activeNodeId: String?,
     docked: Boolean,
     focusMode: Boolean,
@@ -499,6 +526,8 @@ private fun ScopedSidebarHost(
     RecentNodesSidebarContent(
         connectionState = connectionState,
         pendingOfflineCount = pendingOfflineCount,
+        conflictCount = conflictCount,
+        syncClient = syncClient,
         onOpenPairing = {
             if (!docked) ui.isDrawerOpen = false
             ui.showPairingDialog = true
@@ -513,6 +542,7 @@ private fun ScopedSidebarHost(
         galleryItems = galleryItems,
         activeNodeId = activeNodeId,
         onSelectNode = { nodeId ->
+            ui.zoomedInkBlockFileName = null
             syncClient.fetchNode(nodeId)
             if (!docked) ui.isDrawerOpen = false // Auto-hide upon selection
         },

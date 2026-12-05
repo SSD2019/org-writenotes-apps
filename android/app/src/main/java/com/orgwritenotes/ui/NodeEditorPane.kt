@@ -106,14 +106,15 @@ internal fun HybridNodeEditorPane(
     syncClient: EmacsSyncClient,
     isPinned: Boolean = true,
     connectionState: ConnectionState = ConnectionState.DISCONNECTED,
+    toolState: StylusToolState = rememberStylusToolState(),
     onOpenRecentNodes: () -> Unit = {},
     onZoomInkBlock: (String, WriteCanvasBlockView?) -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
-    var showPropertiesDrawer by remember { mutableStateOf(false) }
-    var isEditingTitle by remember { mutableStateOf(false) }
-    var showPlanningDialog by remember { mutableStateOf<String?>(null) } // "scheduled", "deadline", or "tags"
-    var effortDialogMode by remember { mutableStateOf<String?>(null) } // "clockIn" or "edit"
+    var showPropertiesDrawer by remember(snapshot.nodeId) { mutableStateOf(false) }
+    var isEditingTitle by remember(snapshot.nodeId) { mutableStateOf(false) }
+    var showPlanningDialog by remember(snapshot.nodeId) { mutableStateOf<String?>(null) } // "scheduled", "deadline", or "tags"
+    var effortDialogMode by remember(snapshot.nodeId) { mutableStateOf<String?>(null) } // "clockIn" or "edit"
     var editedTitle by remember(snapshot.nodeId, snapshot.header.title) {
         mutableStateOf(snapshot.header.title)
     }
@@ -137,28 +138,43 @@ internal fun HybridNodeEditorPane(
     var blockListClip by remember { mutableStateOf<android.graphics.Rect?>(null) }
     val emacsTheme by syncClient.emacsTheme.collectAsState()
 
-    // Shared Stylus Labs Write Tool State across inline drawings
-    var activeMode by remember(snapshot.nodeId) { mutableStateOf(StylusToolMode.PEN) }
-    var lastEraserMode by remember(snapshot.nodeId) { mutableStateOf(StylusToolMode.ERASER) }
-    var lastSelectMode by remember(snapshot.nodeId) { mutableStateOf(StylusToolMode.SELECT_LASSO) }
-    var lastInsertSpaceMode by remember(snapshot.nodeId) { mutableStateOf(StylusToolMode.INSERT_SPACE_RULED) }
-    var showPenToolbar by remember(snapshot.nodeId) { mutableStateOf(true) }
-    var selectedColor by remember(snapshot.nodeId) {
-        mutableStateOf(if (isEInk) 0xFF000000.toInt() else 0xFF1E293B.toInt())
+    // Shared Stylus Labs Write Tool State persisted across nodes and inline/zoomed modes
+    val activeMode = toolState.effectiveModeFor(isZoomed = false)
+    val lastEraserMode = toolState.lastEraserMode
+    val lastSelectMode = toolState.lastSelectMode
+    val lastInsertSpaceMode = toolState.lastInsertSpaceMode
+    val showPenToolbar = toolState.showPenToolbar
+    val selectedColor = toolState.selectedColor
+    val selectedWidth = toolState.selectedWidth
+    val selectedPenTip = toolState.selectedPenTip
+    val chiselAngle = toolState.chiselAngle
+    val pressureEnabled = toolState.pressureEnabled
+    val snapToGrid = toolState.snapToGrid
+    val lineDrawing = toolState.lineDrawing
+
+    LaunchedEffect(
+        activeMode,
+        selectedColor,
+        selectedWidth,
+        selectedPenTip,
+        pressureEnabled,
+        snapToGrid,
+        lineDrawing,
+        chiselAngle,
+        snapshot.nodeId
+    ) {
+        canvasViews.values.forEach { view ->
+            toolState.applyToCanvas(view)
+        }
     }
-    var selectedWidth by remember(snapshot.nodeId) { mutableStateOf(2.6f) }
-    var selectedPenTip by remember(snapshot.nodeId) { mutableStateOf(WritePenTip.ROUND) }
-    var chiselAngle by remember(snapshot.nodeId) { mutableStateOf(45f) }
-    var pressureEnabled by remember(snapshot.nodeId) { mutableStateOf(true) }
-    var snapToGrid by remember(snapshot.nodeId) { mutableStateOf(false) }
-    var lineDrawing by remember(snapshot.nodeId) { mutableStateOf(false) }
 
     var selectionState by remember(snapshot.nodeId) { mutableStateOf(WriteSelectionState()) }
     var canUndo by remember(snapshot.nodeId) { mutableStateOf(false) }
     var canRedo by remember(snapshot.nodeId) { mutableStateOf(false) }
-    var showPageSetupDialog by remember { mutableStateOf(false) }
-    var showOcrDialog by remember { mutableStateOf(false) }
-    var ocrDraftText by remember { mutableStateOf("") }
+    var showPageSetupDialog by remember(snapshot.nodeId) { mutableStateOf(false) }
+    var showOcrDialog by remember(snapshot.nodeId) { mutableStateOf(false) }
+    var ocrDraftText by remember(snapshot.nodeId) { mutableStateOf("") }
+    var ocrSelectionSvgXml by remember(snapshot.nodeId) { mutableStateOf("") }
 
     // Auto-Hide Stylus Labs Write Toolbar state
     var isToolbarVisible by remember(snapshot.nodeId) { mutableStateOf(inkBlocks.isNotEmpty()) }
@@ -343,7 +359,22 @@ internal fun HybridNodeEditorPane(
                 }
 
                 Box(modifier = Modifier.clickable { syncClient.cycleTodoState(snapshot) }) {
-                    TodoBadge(keyword = snapshot.header.todoKeyword ?: "TODO")
+                    val kw = snapshot.header.todoKeyword
+                    if (kw != null) {
+                        TodoBadge(keyword = kw)
+                    } else {
+                        Text(
+                            text = "+ TODO",
+                            color = if (isEInk) Color.Black else Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                                .border(1.dp, if (isEInk) Color.Black else Color(0xFF334155), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.width(10.dp))
 
@@ -509,6 +540,12 @@ internal fun HybridNodeEditorPane(
             belowLabel = "＋ Add Sketch Below Heading",
             onInsertBelow = {
                 syncClient.insertInkBlock(snapshot.nodeId, afterLine = 0)
+            },
+            onInsertParagraphBelow = {
+                syncClient.insertParagraphBlock(snapshot.nodeId, afterLine = 0)
+            },
+            onInsertChecklistBelow = {
+                syncClient.insertChecklistBlock(snapshot.nodeId, afterLine = 0)
             }
         )
     }
@@ -524,25 +561,18 @@ internal fun HybridNodeEditorPane(
 
                 val applyToolMode: (StylusToolMode, Int, Float, WritePenTip, StylusToolMode?, StylusToolMode?, StylusToolMode?) -> Unit =
                     { newMode, newColor, newWidth, newTip, eraseDef, selectDef, insDef ->
-                        activeMode = newMode
-                        selectedColor = newColor
-                        selectedWidth = newWidth
-                        selectedPenTip = newTip
-                        if (eraseDef != null) lastEraserMode = eraseDef
-                        if (selectDef != null) lastSelectMode = selectDef
-                        if (insDef != null) lastInsertSpaceMode = insDef
+                        toolState.selectToolMode(
+                            newMode = newMode,
+                            newColor = newColor,
+                            newWidth = newWidth,
+                            newTip = newTip,
+                            updateEraserDefault = eraseDef,
+                            updateSelectDefault = selectDef,
+                            updateInsertSpaceDefault = insDef
+                        )
                         // Apply to all mounted inline canvases so whichever the user writes on next uses this tool
                         canvasViews.values.forEach { view ->
-                            view.configureTool(
-                                newMode,
-                                newColor,
-                                newWidth,
-                                newTip,
-                                pressureEnabled,
-                                snapToGrid,
-                                lineDrawing,
-                                chiselAngle
-                            )
+                            toolState.applyToCanvas(view)
                         }
                     }
                 RadialPenMenuHost(
@@ -553,6 +583,7 @@ internal fun HybridNodeEditorPane(
                     selectedPenTip = selectedPenTip,
                     lastEraserMode = lastEraserMode,
                     lastSelectMode = lastSelectMode,
+                    customPensOverride = toolState.customPens,
                     onSelectToolMode = applyToolMode
                 )
                 val toolbarContent: @Composable () -> Unit = {
@@ -576,35 +607,17 @@ internal fun HybridNodeEditorPane(
                             snapToGrid = snapToGrid,
                             lineDrawing = lineDrawing,
                             onToggleSnapToGrid = {
-                                snapToGrid = !snapToGrid
+                                toolState.toggleSnapToGrid()
                                 wakeUpToolbar()
                                 canvasViews.values.forEach { view ->
-                                    view.configureTool(
-                                        activeMode,
-                                        selectedColor,
-                                        selectedWidth,
-                                        selectedPenTip,
-                                        pressureEnabled,
-                                        snapToGrid,
-                                        lineDrawing,
-                                        chiselAngle
-                                    )
+                                    toolState.applyToCanvas(view)
                                 }
                             },
                             onToggleLineDrawing = {
-                                lineDrawing = !lineDrawing
+                                toolState.toggleLineDrawing()
                                 wakeUpToolbar()
                                 canvasViews.values.forEach { view ->
-                                    view.configureTool(
-                                        activeMode,
-                                        selectedColor,
-                                        selectedWidth,
-                                        selectedPenTip,
-                                        pressureEnabled,
-                                        snapToGrid,
-                                        lineDrawing,
-                                        chiselAngle
-                                    )
+                                    toolState.applyToCanvas(view)
                                 }
                             },
                             onPasteClipboard = {
@@ -623,7 +636,10 @@ internal fun HybridNodeEditorPane(
                                 onZoomInkBlock(activeInkBlock.fileName, activeCanvasView)
                             },
                             onSelectToolMode = applyToolMode,
-                            onTogglePenToolbar = { showPenToolbar = !showPenToolbar },
+                            onTogglePenToolbar = {
+                                toolState.togglePenToolbar()
+                                wakeUpToolbar()
+                            },
                             onSelectAllStrokes = { activeCanvasView?.selectAllStrokes() },
                             onApplyStyleToSelection = { activeCanvasView?.applyCurrentStyleToSelection() },
                             onUndo = { activeCanvasView?.performUndo() },
@@ -638,35 +654,17 @@ internal fun HybridNodeEditorPane(
                             pressureEnabled = pressureEnabled,
                             chiselAngle = chiselAngle,
                             onTogglePressure = {
-                                pressureEnabled = !pressureEnabled
+                                toolState.togglePressure()
                                 wakeUpToolbar()
                                 canvasViews.values.forEach { view ->
-                                    view.configureTool(
-                                        activeMode,
-                                        selectedColor,
-                                        selectedWidth,
-                                        selectedPenTip,
-                                        pressureEnabled,
-                                        snapToGrid,
-                                        lineDrawing,
-                                        chiselAngle
-                                    )
+                                    toolState.applyToCanvas(view)
                                 }
                             },
                             onChangeChiselAngle = { newAngle ->
-                                chiselAngle = newAngle
+                                toolState.updateChiselAngle(newAngle)
                                 wakeUpToolbar()
                                 canvasViews.values.forEach { view ->
-                                    view.configureTool(
-                                        activeMode,
-                                        selectedColor,
-                                        selectedWidth,
-                                        selectedPenTip,
-                                        pressureEnabled,
-                                        snapToGrid,
-                                        lineDrawing,
-                                        newAngle
-                                    )
+                                    toolState.applyToCanvas(view)
                                 }
                             },
                             onInsertImage = {
@@ -684,6 +682,9 @@ internal fun HybridNodeEditorPane(
                                     syncClient.toggleCanvasDarkMode()
                                 }
                             },
+                            activeCanvasView = activeCanvasView,
+                            customPensOverride = toolState.customPens,
+                            onUpdateCustomPens = { toolState.updateCustomPens(it) },
                             onUserInteracted = { wakeUpToolbar() }
                         )
 
@@ -691,6 +692,7 @@ internal fun HybridNodeEditorPane(
                             WriteSelectionPopupBar(
                                 selectionCount = selectionState.count,
                                 selectedColor = selectedColor,
+                                activeCanvasView = activeCanvasView,
                                 onDuplicate = {
                                     wakeUpToolbar()
                                     activeCanvasView?.duplicateSelectedStrokes()
@@ -729,10 +731,14 @@ internal fun HybridNodeEditorPane(
                                 },
                                 onConvertToText = {
                                     wakeUpToolbar()
-                                    val cv = activeCanvasView ?: activeInkBlock?.let { canvasViews[it.blockId] }
+                                    val cv = activeCanvasView ?: canvasViews[activeInkBlock.blockId]
                                     if (cv != null) {
                                         scope.launch {
-                                            ocrDraftText = withContext(Dispatchers.Default) { cv.recognizeSelectionOcr() }
+                                            val (text, svg) = withContext(Dispatchers.Default) {
+                                                cv.recognizeSelectionOcr() to cv.copySelectionSvgXml()
+                                            }
+                                            ocrDraftText = text
+                                            ocrSelectionSvgXml = svg
                                             showOcrDialog = true
                                         }
                                     }
@@ -1500,6 +1506,8 @@ internal fun SketchInsertionPopupMenu(
     offset: DpOffset = DpOffset.Zero,
     onInsertBelow: () -> Unit,
     onInsertAbove: (() -> Unit)? = null,
+    onInsertParagraphBelow: (() -> Unit)? = null,
+    onInsertChecklistBelow: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     belowLabel: String = "＋ Add Sketch Here",
     aboveLabel: String = "＋ Add Sketch Above"
@@ -1540,6 +1548,38 @@ internal fun SketchInsertionPopupMenu(
                 onClick = {
                     onDismissRequest()
                     onInsertAbove()
+                }
+            )
+        }
+        if (onInsertParagraphBelow != null) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "＋ Add Paragraph Below",
+                        color = if (isEInk) Color.Black else Color(0xFFE2E8F0),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                onClick = {
+                    onDismissRequest()
+                    onInsertParagraphBelow()
+                }
+            )
+        }
+        if (onInsertChecklistBelow != null) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "＋ Add Checklist Below",
+                        color = if (isEInk) Color.Black else Color(0xFFE2E8F0),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                onClick = {
+                    onDismissRequest()
+                    onInsertChecklistBelow()
                 }
             )
         }

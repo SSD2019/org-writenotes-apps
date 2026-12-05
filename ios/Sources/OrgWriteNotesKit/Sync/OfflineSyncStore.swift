@@ -29,7 +29,7 @@ public struct PendingInkCommit: Codable, Equatable, Sendable {
     }
 }
 
-/// Persistent offline storage for iPadOS (Application Support directory + standalone `.svgz` files).
+/// Persistent offline storage for iPadOS (Application Support directory + ACK-gated commit queue).
 public final class OfflineSyncStore: @unchecked Sendable {
     private let baseDir: URL
     private let lock = NSLock()
@@ -67,7 +67,7 @@ public final class OfflineSyncStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         var queue = loadPendingCommitsUnlocked()
-        // Coalesce multiple offline edits to the same (nodeId, fileName)
+        // Coalesce multiple offline edits to the same (nodeId, fileName), preserving original baseEtag
         if let idx = queue.firstIndex(where: { $0.nodeId == commit.nodeId && $0.fileName == commit.fileName }) {
             var updated = commit
             if updated.baseEtag == nil {
@@ -76,6 +76,24 @@ public final class OfflineSyncStore: @unchecked Sendable {
             queue[idx] = updated
         } else {
             queue.append(commit)
+        }
+        savePendingCommitsUnlocked(queue)
+    }
+
+    /// Returns queued commits without deleting them on disk until `acknowledgeCommit` is called.
+    public func peekCommits() -> [PendingInkCommit] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadPendingCommitsUnlocked()
+    }
+
+    /// Removes a specific commit only after Emacs acknowledges it (and matches timestamp so newer strokes survive).
+    public func acknowledgeCommit(nodeId: String, fileName: String, upToTimestamp: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        var queue = loadPendingCommitsUnlocked()
+        queue.removeAll {
+            $0.nodeId == nodeId && $0.fileName == fileName && $0.timestamp <= upToTimestamp + 1e-6
         }
         savePendingCommitsUnlocked(queue)
     }
@@ -108,4 +126,3 @@ public final class OfflineSyncStore: @unchecked Sendable {
         }
     }
 }
-

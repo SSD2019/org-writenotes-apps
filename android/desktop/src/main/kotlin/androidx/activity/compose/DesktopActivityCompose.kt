@@ -11,6 +11,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 object DesktopBackDispatcher {
     private val handlers = CopyOnWriteArrayList<() -> Unit>()
 
+    val hasHandlers: Boolean
+        get() = handlers.isNotEmpty()
+
     fun register(handler: () -> Unit) {
         handlers.add(handler)
     }
@@ -23,6 +26,17 @@ object DesktopBackDispatcher {
         val last = handlers.lastOrNull() ?: return false
         last.invoke()
         return true
+    }
+
+    fun handleKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN &&
+            event.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE &&
+            !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+            hasHandlers
+        ) {
+            return onBackPressed()
+        }
+        return false
     }
 }
 

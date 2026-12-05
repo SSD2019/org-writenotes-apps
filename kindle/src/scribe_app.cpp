@@ -102,7 +102,7 @@ void KindleScribeApp::applyPenSettings() {
     };
     m_penWidth     = kWidths[std::clamp(m_penWidthIdx, 0, 2)];
     m_penColorArgb = kColors[std::clamp(m_penColorIdx, 0, 3)];
-    const int tipType = (m_penColorIdx == 3) ? 1 : 0; // highlighter vs normal
+    const int tipType = (m_penColorIdx == 3) ? 0 : 1; // 0 = FLAT (highlighter), 1 = ROUND (normal pen)
     wn_session_set_pen(
         m_sessionHandle,
         m_penColorArgb,
@@ -127,7 +127,7 @@ void KindleScribeApp::syncPageInfoFromEngine() {
     if (wn_session_get_page_info(m_sessionHandle, info8)) {
         if (info8[0] > 0) m_pageWidth  = info8[0];
         if (info8[1] > 0) m_pageHeight = info8[1];
-        m_rulingStyle = std::clamp(info8[7], 0, 4);
+        m_rulingStyle = std::clamp(info8[7], 0, 7);
     }
 }
 
@@ -136,8 +136,36 @@ void KindleScribeApp::ensureCanvasRendered() {
 
     syncPageInfoFromEngine();
     const float scale = computeViewScale();
-    m_renderWidth  = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageWidth) * scale)));
-    m_renderHeight = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageHeight) * scale)));
+    const int fullW = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageWidth) * scale)));
+    const int fullH = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageHeight) * scale)));
+    const uint64_t fullPixels = static_cast<uint64_t>(fullW) * static_cast<uint64_t>(fullH);
+
+    // Guard against 32-bit armhf OOM on zoomed/tall pages (>12 MP -> render only visible framebuffer viewport)
+    if (fullPixels > 12000000ULL) {
+        const int vpW = std::max(64, m_fb.width());
+        const int vpH = std::max(64, m_fb.height());
+        m_renderWidth  = vpW;
+        m_renderHeight = vpH;
+        const size_t neededBytes = static_cast<size_t>(vpW) * vpH * 4;
+        if (m_canvasRgba.size() < neededBytes) {
+            m_canvasRgba.assign(neededBytes, 0xFF);
+        }
+        if (wn_session_render_tile_scaled_rgba(
+                m_sessionHandle,
+                m_canvasRgba.data(),
+                vpW,
+                vpH,
+                m_panX / scale,
+                m_panY / scale,
+                scale
+            )) {
+            m_canvasDirty = false;
+        }
+        return;
+    }
+
+    m_renderWidth  = fullW;
+    m_renderHeight = fullH;
 
     const size_t neededBytes = static_cast<size_t>(m_renderWidth) * m_renderHeight * 4;
     if (m_canvasRgba.size() < neededBytes) {
@@ -160,10 +188,15 @@ void KindleScribeApp::blitCanvasRectToFb(int x, int y, int w, int h) {
 
     m_fb.fillRect(x0, y0, x1 - x0, y1 - y0, 0xFF);
 
+    const float scale = computeViewScale();
+    const int fullW = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageWidth) * scale)));
+    const int fullH = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageHeight) * scale)));
+    const bool isViewportTiled = (static_cast<uint64_t>(fullW) * static_cast<uint64_t>(fullH)) > 12000000ULL;
+
     const int panX = static_cast<int>(std::lround(m_panX));
     const int panY = static_cast<int>(std::lround(m_panY));
-    const int srcX = x0 + panX;
-    const int srcY = y0 + panY;
+    const int srcX = isViewportTiled ? x0 : (x0 + panX);
+    const int srcY = isViewportTiled ? y0 : (y0 + panY);
 
     const int copyLeft   = std::max(0, srcX);
     const int copyTop    = std::max(0, srcY);
@@ -187,7 +220,7 @@ void KindleScribeApp::blitCanvasRectToFb(int x, int y, int w, int h) {
         );
     }
 
-    const int pageBottomScreen = m_renderHeight - panY;
+    const int pageBottomScreen = fullH - panY;
     if (pageBottomScreen >= y0 && pageBottomScreen < y1) {
         m_fb.drawHLine(x0, pageBottomScreen, x1 - x0, 0xA0);
     }
@@ -378,10 +411,11 @@ void KindleScribeApp::drawPagePopover() {
         m_fb.drawText(bx + 8, by + 19, label, fg, bg, 2);
     };
 
-    // Row 0: Ruling styles
+    // Row 0: Ruling styles (0=Standard Line, 1=Dotted, 2=Engineer Grid, 4=Music Staff, 5=Cornell)
     const char* rules[5] = { "Line", "Dot", "Grid", "Music", "Corn" };
+    const int ruleCodes[5] = { 0, 1, 2, 4, 5 };
     for (int i = 0; i < 5; ++i) {
-        drawBtn(i, 0, 5, rules[i], m_rulingStyle == i);
+        drawBtn(i, 0, 5, rules[i], m_rulingStyle == ruleCodes[i]);
     }
 
     // Row 1: Multi-sketch switcher + Trim
@@ -393,12 +427,14 @@ void KindleScribeApp::drawPagePopover() {
     drawBtn(3, 1, 5, "+Skch", false);
     drawBtn(4, 1, 5, "Trim", false);
 
-    // Row 2: Zoom / Pan
+    // Row 2: Zoom / Page Scroll
     int zoomPct = static_cast<int>(std::lround(m_viewZoom * 100.0f));
-    drawBtn(0, 2, 4, "Zoom -", false);
-    drawBtn(1, 2, 4, std::to_string(zoomPct) + "%", std::abs(m_viewZoom - 1.0f) < 0.05f);
-    drawBtn(2, 2, 4, "Zoom +", false);
-    drawBtn(3, 2, 4, "Reset", false);
+    drawBtn(0, 2, 6, "Z-", false);
+    drawBtn(1, 2, 6, std::to_string(zoomPct) + "%", std::abs(m_viewZoom - 1.0f) < 0.05f);
+    drawBtn(2, 2, 6, "Z+", false);
+    drawBtn(3, 2, 6, "PgUp", false);
+    drawBtn(4, 2, 6, "PgDn", false);
+    drawBtn(5, 2, 6, "Reset", false);
 }
 
 void KindleScribeApp::drawOrgPopover() {
@@ -453,8 +489,9 @@ void KindleScribeApp::drawSidebarOverlay() {
     else if (m_sidebarTab == SidebarTab::AGENDA) list = &m_agendaNodes;
     else if (m_sidebarTab == SidebarTab::GALLERY) list = &m_galleryNodes;
 
-    if (list->empty() && !m_outlineNodes.empty()) {
-        list = &m_outlineNodes;
+    if (list->empty()) {
+        m_fb.drawText(18, sbY + 78, "(No entries yet)", 0x50, 0xFA, 2);
+        return;
     }
 
     int itemY = sbY + 62;
@@ -512,6 +549,24 @@ void KindleScribeApp::refreshCanvasDirtyRect(
     ensureCanvasRendered();
 
     const float scale = computeViewScale();
+    const int fullW = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageWidth) * scale)));
+    const int fullH = std::max(64, static_cast<int>(std::lround(static_cast<float>(m_pageHeight) * scale)));
+    if ((static_cast<uint64_t>(fullW) * static_cast<uint64_t>(fullH)) > 12000000ULL) {
+        m_canvasDirty = true;
+        ensureCanvasRendered();
+        const int panX = static_cast<int>(std::lround(m_panX));
+        const int panY = static_cast<int>(std::lround(m_panY));
+        const int sx0 = std::clamp(static_cast<int>(std::floor(left)) - 12 - panX, 0, m_fb.width());
+        const int sy0 = std::clamp(static_cast<int>(std::floor(top)) - 12 - panY, 0, m_fb.height());
+        const int sx1 = std::clamp(static_cast<int>(std::ceil(right)) + 12 - panX, 0, m_fb.width());
+        const int sy1 = std::clamp(static_cast<int>(std::ceil(bottom)) + 12 - panY, 0, m_fb.height());
+        if (sx1 > sx0 && sy1 > sy0) {
+            blitCanvasRectToFb(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            drawPillAndOverlays();
+            m_fb.refreshRect(EinkRect{ sx0, sy0, sx1 - sx0, sy1 - sy0 }, wf, /*fullFlash=*/false);
+        }
+        return;
+    }
     const int panX = static_cast<int>(std::lround(m_panX));
     const int panY = static_cast<int>(std::lround(m_panY));
 
@@ -794,16 +849,20 @@ bool KindleScribeApp::handlePopoverTap(float x, float y) {
 
     if (m_popover == PopoverKind::PAGE && pointInRect(x, y, kPillX, kPopoverY, kPagePopW, kPagePopH)) {
         int row = std::clamp(static_cast<int>(y - (kPopoverY + 10)) / 60, 0, 2);
-        int cols = (row == 2) ? 4 : 5;
+        int cols = (row == 2) ? 6 : 5;
         int bw = (kPagePopW - 16) / cols;
         int col = std::clamp(static_cast<int>(x - (kPillX + 8)) / bw, 0, cols - 1);
         int dims4[4] = {0};
         int dims2[2] = {0};
 
         if (row == 0) {
-            m_rulingStyle = col;
+            static const int kRuleCodes[5] = { 0, 1, 2, 4, 5 };
+            m_rulingStyle = kRuleCodes[std::clamp(col, 0, 4)];
+            const int xr = (m_rulingStyle == 1 || m_rulingStyle == 2) ? 48 : 0;
+            const int yr = 48;
+            const int marginL = (m_rulingStyle == 5) ? 200 : 0;
             wn_session_set_page_setup(
-                m_sessionHandle, m_pageWidth, m_pageHeight, 48, 48, 0,
+                m_sessionHandle, m_pageWidth, m_pageHeight, xr, yr, marginL,
                 static_cast<int>(0xFFFFFFFF), static_cast<int>(0xFF888888),
                 m_rulingStyle, dims4
             );
@@ -830,9 +889,13 @@ bool KindleScribeApp::handlePopoverTap(float x, float y) {
                 }
             }
         } else {
+            const float stepY = static_cast<float>(m_fb.height()) * 0.75f;
+            const float maxPanY = std::max(0.0f, static_cast<float>(m_pageHeight) * computeViewScale() - static_cast<float>(m_fb.height()) * 0.5f);
             if (col == 0) { m_viewZoom = std::max(0.5f, m_viewZoom - 0.25f); m_canvasDirty = true; renderFullScreen(false); }
-            else if (col == 1 || col == 3) { m_viewZoom = 1.0f; m_panX = 0.0f; m_panY = 0.0f; m_canvasDirty = true; renderFullScreen(false); }
-            else if (col == 2) { m_viewZoom = std::min(2.0f, m_viewZoom + 0.25f); m_canvasDirty = true; renderFullScreen(false); }
+            else if (col == 1 || col == 5) { m_viewZoom = 1.0f; m_panX = 0.0f; m_panY = 0.0f; m_canvasDirty = true; renderFullScreen(false); }
+            else if (col == 2) { m_viewZoom = std::min(2.5f, m_viewZoom + 0.25f); m_canvasDirty = true; renderFullScreen(false); }
+            else if (col == 3) { m_panY = std::max(0.0f, m_panY - stepY); m_canvasDirty = true; renderFullScreen(false); }
+            else if (col == 4) { m_panY = std::min(maxPanY, m_panY + stepY); m_canvasDirty = true; renderFullScreen(false); }
         }
         return true;
     }
@@ -887,14 +950,18 @@ bool KindleScribeApp::handleSidebarTap(float x, float y) {
             queueAsyncFetchNodeList(m_sidebarTab);
         } else if (m_sync.isConnected()) {
             std::vector<OrgNodeSummary> remote;
-            const char* filt = (m_sidebarTab == SidebarTab::AGENDA) ? "agenda"
-                : (m_sidebarTab == SidebarTab::HISTORY ? "pushed_history"
-                : (m_sidebarTab == SidebarTab::GALLERY ? "gallery" : "buffer_outline"));
-            if (m_sync.fetchNodeList(filt, &remote)) {
-                if (m_sidebarTab == SidebarTab::HISTORY) m_historyNodes = std::move(remote);
-                else if (m_sidebarTab == SidebarTab::AGENDA) m_agendaNodes = std::move(remote);
-                else if (m_sidebarTab == SidebarTab::GALLERY) m_galleryNodes = std::move(remote);
-                else m_outlineNodes = std::move(remote);
+            if (m_sidebarTab == SidebarTab::GALLERY) {
+                if (m_sync.fetchGalleryList(&remote)) {
+                    m_galleryNodes = std::move(remote);
+                }
+            } else {
+                const char* filt = (m_sidebarTab == SidebarTab::AGENDA) ? "agenda"
+                    : (m_sidebarTab == SidebarTab::HISTORY ? "pushed_history" : "buffer_outline");
+                if (m_sync.fetchNodeList(filt, &remote)) {
+                    if (m_sidebarTab == SidebarTab::HISTORY) m_historyNodes = std::move(remote);
+                    else if (m_sidebarTab == SidebarTab::AGENDA) m_agendaNodes = std::move(remote);
+                    else m_outlineNodes = std::move(remote);
+                }
             }
         }
         renderOverlayOnly(EinkWaveform::A2);
@@ -905,7 +972,6 @@ bool KindleScribeApp::handleSidebarTap(float x, float y) {
     if (m_sidebarTab == SidebarTab::HISTORY) list = &m_historyNodes;
     else if (m_sidebarTab == SidebarTab::AGENDA) list = &m_agendaNodes;
     else if (m_sidebarTab == SidebarTab::GALLERY) list = &m_galleryNodes;
-    if (list->empty() && !m_outlineNodes.empty()) list = &m_outlineNodes;
 
     int relY = static_cast<int>(y) - (kStripY + 62);
     if (relY >= 0) {
@@ -991,9 +1057,14 @@ void KindleScribeApp::handleEraserEvent(
     if (ev.action == ScribeEventAction::DOWN) {
         m_prevX = canvasX;
         m_prevY = canvasY;
+        wn_session_begin_undo_group(m_sessionHandle);
         bool erased = false;
         if (m_eraserMode == EraserMode::RULED) {
             erased = wn_session_erase_ruled_line_at(m_sessionHandle, pageY, dirtyPage4);
+        } else if (m_eraserMode == EraserMode::SEGMENT) {
+            erased = wn_session_erase_free_segment(
+                m_sessionHandle, pageX, pageY, pageX, pageY, eraseRadiusPage, dirtyPage4
+            );
         } else {
             erased = wn_session_erase_at(m_sessionHandle, pageX, pageY, eraseRadiusPage, dirtyPage4);
         }
@@ -1008,6 +1079,13 @@ void KindleScribeApp::handleEraserEvent(
         bool erased = false;
         if (m_eraserMode == EraserMode::RULED) {
             erased = wn_session_erase_ruled_line_at(m_sessionHandle, pageY, dirtyPage4);
+        } else if (m_eraserMode == EraserMode::SEGMENT) {
+            erased = wn_session_erase_free_segment(
+                m_sessionHandle,
+                (m_prevX + m_panX) / scale, (m_prevY + m_panY) / scale,
+                pageX, pageY,
+                eraseRadiusPage, dirtyPage4
+            );
         } else {
             erased = wn_session_erase_segment(
                 m_sessionHandle,
@@ -1026,6 +1104,7 @@ void KindleScribeApp::handleEraserEvent(
         m_prevX = canvasX;
         m_prevY = canvasY;
     } else if (ev.action == ScribeEventAction::UP) {
+        wn_session_end_undo_group(m_sessionHandle);
         m_canvasDirty = true;
         m_commitPending = true;
         renderFullScreen(/*fullFlash=*/false);
@@ -1786,10 +1865,13 @@ void KindleScribeApp::asyncWorkerLoop() {
             }
             case AsyncOpType::FETCH_NODE_LIST: {
                 if (!m_sync.isConnected()) break;
-                const char* filt = (task.tab == SidebarTab::AGENDA) ? "agenda"
-                    : (task.tab == SidebarTab::HISTORY ? "pushed_history"
-                    : (task.tab == SidebarTab::GALLERY ? "gallery" : "buffer_outline"));
-                res.ok = m_sync.fetchNodeList(filt, &res.nodes);
+                if (task.tab == SidebarTab::GALLERY) {
+                    res.ok = m_sync.fetchGalleryList(&res.nodes);
+                } else {
+                    const char* filt = (task.tab == SidebarTab::AGENDA) ? "agenda"
+                        : (task.tab == SidebarTab::HISTORY ? "pushed_history" : "buffer_outline");
+                    res.ok = m_sync.fetchNodeList(filt, &res.nodes);
+                }
                 break;
             }
             case AsyncOpType::FETCH_NODE: {

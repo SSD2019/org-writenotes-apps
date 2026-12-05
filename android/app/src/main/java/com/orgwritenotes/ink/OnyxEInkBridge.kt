@@ -260,46 +260,235 @@ object OnyxEInkBridge {
             runCatching { EpdController.getMaxTouchPressure() }.getOrDefault(0f)
                 .let { if (it > 0f) it else 4096f }
 
-        // The SDK delivers callbacks on its own thread; the listener touches views and Compose
-        // state, so hop to the main looper (FIFO keeps stroke order).
+        // The SDK delivers callbacks on its own thread; batch 240Hz points into a single main-thread
+        // Runnable per frame instead of allocating and posting one Runnable per TouchPoint.
         private val main = Handler(Looper.getMainLooper())
+        private val batchLock = Any()
+        private var moveBuf = FloatArray(128 * 5) // x, y, p, tx, ty
+        private var moveTsBuf = LongArray(128)
+        private var moveCount = 0
+        private var moveDrainScheduled = false
+        private var lastQueuedMoveTs = -1L
+
+        private var eraseBuf = FloatArray(128 * 2) // x, y
+        private var eraseTsBuf = LongArray(128)
+        private var eraseCount = 0
+        private var eraseDrainScheduled = false
+        private var lastQueuedEraseTs = -1L
 
         private fun TouchPoint.pressure01() = (pressure / maxPressure).coerceIn(0f, 1f)
+
+        private val drainMovesRunnable = Runnable {
+            drainPendingMovesOnMain()
+        }
+
+        private val drainErasesRunnable = Runnable {
+            drainPendingErasesOnMain()
+        }
+
+        private fun enqueueMovePointLocked(x: Float, y: Float, p: Float, tx: Float, ty: Float, t: Long) {
+            if (moveTsBuf.size <= moveCount) {
+                val nextCap = moveTsBuf.size * 2
+                moveBuf = moveBuf.copyOf(nextCap * 5)
+                moveTsBuf = moveTsBuf.copyOf(nextCap)
+            }
+            val base = moveCount * 5
+            moveBuf[base] = x
+            moveBuf[base + 1] = y
+            moveBuf[base + 2] = p
+            moveBuf[base + 3] = tx
+            moveBuf[base + 4] = ty
+            moveTsBuf[moveCount] = t
+            moveCount++
+            if (t > lastQueuedMoveTs) {
+                lastQueuedMoveTs = t
+            }
+        }
+
+        private fun drainPendingMovesOnMain() {
+            val count: Int
+            val snapshotFloats: FloatArray
+            val snapshotTs: LongArray
+            synchronized(batchLock) {
+                moveDrainScheduled = false
+                count = moveCount
+                if (count == 0) return
+                snapshotFloats = moveBuf.copyOf(count * 5)
+                snapshotTs = moveTsBuf.copyOf(count)
+                moveCount = 0
+            }
+            for (i in 0 until count) {
+                val base = i * 5
+                listener.onRawStrokeMove(
+                    snapshotFloats[base],
+                    snapshotFloats[base + 1],
+                    snapshotFloats[base + 2],
+                    snapshotFloats[base + 3],
+                    snapshotFloats[base + 4],
+                    snapshotTs[i]
+                )
+            }
+        }
+
+        private fun enqueueErasePointLocked(x: Float, y: Float, t: Long) {
+            if (eraseTsBuf.size <= eraseCount) {
+                val nextCap = eraseTsBuf.size * 2
+                eraseBuf = eraseBuf.copyOf(nextCap * 2)
+                eraseTsBuf = eraseTsBuf.copyOf(nextCap)
+            }
+            val base = eraseCount * 2
+            eraseBuf[base] = x
+            eraseBuf[base + 1] = y
+            eraseTsBuf[eraseCount] = t
+            eraseCount++
+            if (t > lastQueuedEraseTs) {
+                lastQueuedEraseTs = t
+            }
+        }
+
+        private fun drainPendingErasesOnMain() {
+            val count: Int
+            val snapshotFloats: FloatArray
+            val snapshotTs: LongArray
+            synchronized(batchLock) {
+                eraseDrainScheduled = false
+                count = eraseCount
+                if (count == 0) return
+                snapshotFloats = eraseBuf.copyOf(count * 2)
+                snapshotTs = eraseTsBuf.copyOf(count)
+                eraseCount = 0
+            }
+            for (i in 0 until count) {
+                val base = i * 2
+                listener.onRawEraseMove(
+                    snapshotFloats[base],
+                    snapshotFloats[base + 1],
+                    snapshotTs[i]
+                )
+            }
+        }
 
         override fun onBeginRawDrawing(shortcutDrawing: Boolean, point: TouchPoint) {
             val x = point.x; val y = point.y; val p = point.pressure01()
             val tx = point.tiltX.toFloat(); val ty = point.tiltY.toFloat(); val t = point.timestamp
+            ChoreographerWatchdog.notifyTouchGesture(active = true)
+            synchronized(batchLock) {
+                moveCount = 0
+                moveDrainScheduled = false
+                lastQueuedMoveTs = t
+            }
+            main.removeCallbacks(drainMovesRunnable)
             main.post { listener.onRawStrokeBegin(x, y, p, tx, ty, t) }
         }
 
         override fun onRawDrawingTouchPointMoveReceived(point: TouchPoint) {
             val x = point.x; val y = point.y; val p = point.pressure01()
             val tx = point.tiltX.toFloat(); val ty = point.tiltY.toFloat(); val t = point.timestamp
-            main.post { listener.onRawStrokeMove(x, y, p, tx, ty, t) }
+            val shouldPost: Boolean
+            synchronized(batchLock) {
+                enqueueMovePointLocked(x, y, p, tx, ty, t)
+                shouldPost = !moveDrainScheduled
+                if (shouldPost) moveDrainScheduled = true
+            }
+            if (shouldPost) {
+                main.post(drainMovesRunnable)
+            }
         }
 
         override fun onRawDrawingTouchPointListReceived(pointList: TouchPointList) {
-            // Per-point moves are already delivered above; the list is the whole stroke on pen-up.
+            val n = pointList.size()
+            if (n <= 0) return
+            var shouldPost = false
+            synchronized(batchLock) {
+                val cutoffTs = lastQueuedMoveTs
+                var addedAny = false
+                for (i in 0 until n) {
+                    val pt = pointList.get(i) ?: continue
+                    val t = pt.timestamp
+                    if (cutoffTs >= 0L && t <= cutoffTs) continue
+                    enqueueMovePointLocked(
+                        pt.x,
+                        pt.y,
+                        pt.pressure01(),
+                        pt.tiltX.toFloat(),
+                        pt.tiltY.toFloat(),
+                        t
+                    )
+                    addedAny = true
+                }
+                if (addedAny && !moveDrainScheduled) {
+                    moveDrainScheduled = true
+                    shouldPost = true
+                }
+            }
+            if (shouldPost) {
+                main.post(drainMovesRunnable)
+            }
         }
 
         override fun onEndRawDrawing(outLimitRegion: Boolean, point: TouchPoint) {
-            main.post { listener.onRawStrokeEnd() }
+            ChoreographerWatchdog.notifyTouchGesture(active = false)
+            main.post {
+                drainPendingMovesOnMain()
+                listener.onRawStrokeEnd()
+            }
         }
 
         override fun onBeginRawErasing(shortcutErasing: Boolean, point: TouchPoint) {
             val x = point.x; val y = point.y; val t = point.timestamp
+            ChoreographerWatchdog.notifyTouchGesture(active = true)
+            synchronized(batchLock) {
+                eraseCount = 0
+                eraseDrainScheduled = false
+                lastQueuedEraseTs = t
+            }
+            main.removeCallbacks(drainErasesRunnable)
             main.post { listener.onRawEraseBegin(x, y, t) }
         }
 
         override fun onRawErasingTouchPointMoveReceived(point: TouchPoint) {
             val x = point.x; val y = point.y; val t = point.timestamp
-            main.post { listener.onRawEraseMove(x, y, t) }
+            val shouldPost: Boolean
+            synchronized(batchLock) {
+                enqueueErasePointLocked(x, y, t)
+                shouldPost = !eraseDrainScheduled
+                if (shouldPost) eraseDrainScheduled = true
+            }
+            if (shouldPost) {
+                main.post(drainErasesRunnable)
+            }
         }
 
-        override fun onRawErasingTouchPointListReceived(pointList: TouchPointList) {}
+        override fun onRawErasingTouchPointListReceived(pointList: TouchPointList) {
+            val n = pointList.size()
+            if (n <= 0) return
+            var shouldPost = false
+            synchronized(batchLock) {
+                val cutoffTs = lastQueuedEraseTs
+                var addedAny = false
+                for (i in 0 until n) {
+                    val pt = pointList.get(i) ?: continue
+                    val t = pt.timestamp
+                    if (cutoffTs >= 0L && t <= cutoffTs) continue
+                    enqueueErasePointLocked(pt.x, pt.y, t)
+                    addedAny = true
+                }
+                if (addedAny && !eraseDrainScheduled) {
+                    eraseDrainScheduled = true
+                    shouldPost = true
+                }
+            }
+            if (shouldPost) {
+                main.post(drainErasesRunnable)
+            }
+        }
 
         override fun onEndRawErasing(outLimitRegion: Boolean, point: TouchPoint) {
-            main.post { listener.onRawEraseEnd() }
+            ChoreographerWatchdog.notifyTouchGesture(active = false)
+            main.post {
+                drainPendingErasesOnMain()
+                listener.onRawEraseEnd()
+            }
         }
     }
 }

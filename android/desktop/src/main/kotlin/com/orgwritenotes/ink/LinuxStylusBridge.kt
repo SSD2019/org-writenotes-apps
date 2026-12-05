@@ -22,37 +22,42 @@ object LinuxStylusBridge {
         val tipDown: Boolean = false,
         val pressure: Float = 0.5f,
         val tiltRad: Float = 0f,
-        val tiltXDeg: Float = 0f,
-        val tiltYDeg: Float = 0f,
+        val tiltXRad: Float = 0f,
+        val tiltYRad: Float = 0f,
         val buttonMask: Int = 0,
         val barrelPrimary: Boolean = false,
         val barrelSecondary: Boolean = false,
         val lastStylusTimestampMs: Float = 0f,
         val detectedDeviceCount: Int = 0
     ) {
+        val tiltXDeg: Float
+            get() = Math.toDegrees(tiltXRad.toDouble()).toFloat()
+
+        val tiltYDeg: Float
+            get() = Math.toDegrees(tiltYRad.toDouble()).toFloat()
+
         /**
-         * Converts hardware X/Y tilt angles (degrees) into Android's spherical
-         * `AXIS_TILT` (radians from vertical, `0..pi/2`) and `AXIS_ORIENTATION` (azimuth radians).
+         * Converts hardware X/Y tilt angles (already in radians from `linux_stylus_input.cpp`)
+         * into Android's spherical `AXIS_TILT` (`0..pi/2`) and `AXIS_ORIENTATION` (azimuth radians).
          */
         fun computeTiltAndOrientationRad(): Pair<Float, Float> {
-            if (tiltXDeg == 0f && tiltYDeg == 0f) return tiltRad to 0f
-            val txRad = Math.toRadians(tiltXDeg.toDouble())
-            val tyRad = Math.toRadians(tiltYDeg.toDouble())
+            val maxTiltRad = (Math.PI * 0.499).toFloat()
+            if (tiltXRad == 0f && tiltYRad == 0f) {
+                return tiltRad.coerceIn(0f, (Math.PI / 2.0).toFloat()) to 0f
+            }
+            val txRad = tiltXRad.coerceIn(-maxTiltRad, maxTiltRad).toDouble()
+            val tyRad = tiltYRad.coerceIn(-maxTiltRad, maxTiltRad).toDouble()
             val gx = tan(txRad)
             val gy = tan(tyRad)
-            val computedTiltRad = if (tiltRad > 0.001f) {
-                tiltRad
-            } else {
-                atan2(hypot(gx, gy), 1.0).toFloat().coerceIn(0f, (Math.PI / 2.0).toFloat())
-            }
-            val orientationRad = atan2(gx, -gy).toFloat()
+            val computedTiltRad = atan2(hypot(gx, gy), 1.0).toFloat()
+                .coerceIn(0f, (Math.PI / 2.0).toFloat())
+            val orientationRad = atan2(gy, gx).toFloat()
             return computedTiltRad to orientationRad
         }
     }
 
     private val initialized = AtomicBoolean(false)
     private val stateBuffer8 = FloatArray(8)
-    private val historyBufferFlat6 = FloatArray(64 * 6)
 
     fun ensureInitialized(): Boolean {
         if (!WriteNativeBridge.isNativeLoaded) return false
@@ -79,12 +84,13 @@ object LinuxStylusBridge {
     fun pollSnapshot(): StylusSnapshot {
         if (!ensureInitialized()) return StylusSnapshot()
         return try {
-            val histCount = nativePollStylusState(stateBuffer8, historyBufferFlat6)
+            val histCount = nativePollStylusState(stateBuffer8, null)
             val toolType = stateBuffer8[0].toInt()
             val pressure = stateBuffer8[1].coerceIn(0f, 1f)
-            val tiltRad = stateBuffer8[2]
-            val tiltX = stateBuffer8[3].coerceIn(-90f, 90f)
-            val tiltY = stateBuffer8[4].coerceIn(-90f, 90f)
+            val halfPi = (Math.PI / 2.0).toFloat()
+            val tiltRad = stateBuffer8[2].coerceIn(0f, halfPi)
+            val tiltXRad = stateBuffer8[3].coerceIn(-halfPi, halfPi)
+            val tiltYRad = stateBuffer8[4].coerceIn(-halfPi, halfPi)
             val btnMask = stateBuffer8[5].toInt()
             val lastTs = stateBuffer8[6]
             val devCount = stateBuffer8[7].toInt()
@@ -101,8 +107,8 @@ object LinuxStylusBridge {
                 tipDown = tipDown,
                 pressure = pressure,
                 tiltRad = tiltRad,
-                tiltXDeg = tiltX,
-                tiltYDeg = tiltY,
+                tiltXRad = tiltXRad,
+                tiltYRad = tiltYRad,
                 buttonMask = btnMask,
                 barrelPrimary = (btnMask and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0,
                 barrelSecondary = (btnMask and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0,

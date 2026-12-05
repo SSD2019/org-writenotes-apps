@@ -29,9 +29,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.orgwritenotes.ink.OcrSmartInsert
 import com.orgwritenotes.ink.OnyxEInkBridge
 import com.orgwritenotes.model.*
+import com.orgwritenotes.sync.AppLogger
 import com.orgwritenotes.sync.ConnectionState
+import com.orgwritenotes.sync.EmacsSyncClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // Small shared widgets and dialogs: TODO badge, empty-editor placeholder, pairing dialog.
 
@@ -180,7 +186,7 @@ internal fun PairingModalDialog(
                     Text("One-Tap Connect via ADB (ws://127.0.0.1:9876)")
                 }
 
-                Divider()
+                HorizontalDivider()
 
                 Text(
                     text = "Option 2: LAN / Tailscale / QR Payload (M-x org-writenotes-pair-qr)",
@@ -209,6 +215,26 @@ internal fun PairingModalDialog(
                 )
 
                 var showLogs by remember { mutableStateOf(false) }
+                var diagnosticsEnabled by remember { mutableStateOf(AppLogger.enabled) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Diagnostics Log",
+                        color = if (isEInk) Color.Black else Color(0xFFE2E8F0),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Switch(
+                        checked = diagnosticsEnabled,
+                        onCheckedChange = { enabled ->
+                            diagnosticsEnabled = enabled
+                            AppLogger.setEnabled(ctx, enabled)
+                        }
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -217,9 +243,8 @@ internal fun PairingModalDialog(
                     TextButton(onClick = { showLogs = !showLogs }) {
                         Text(if (showLogs) "Hide Diagnostics" else "View Diagnostics")
                     }
-                    val ctx = androidx.compose.ui.platform.LocalContext.current
                     TextButton(onClick = {
-                        val bundle = com.orgwritenotes.sync.AppLogger.dumpDebugBundle()
+                        val bundle = AppLogger.dumpDebugBundle()
                         val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("OrgWriteNotes Logs", bundle))
                         android.widget.Toast.makeText(ctx, "Debug bundle copied to clipboard", android.widget.Toast.LENGTH_SHORT).show()
@@ -306,4 +331,154 @@ internal fun ConnectionDot(state: ConnectionState, size: Dp) {
             else -> drawCircle(Color.Black, radius = r - stroke.width / 2f, style = stroke)
         }
     }
+}
+
+/**
+ * Shared Handwriting OCR Conversion Dialog used by BOTH inline (`NodeEditorPane`) and
+ * full-screen zoomed (`WriteZoomedEditorOverlay`) modes.
+ *
+ * Shows instant local stroke OCR immediately, asynchronously upgrades recognition via neural
+ * TrOCR (`syncClient.recognizeSvgOcr`) when connected to Emacs, and offers smart checkbox
+ * and LaTeX math insertion (`OcrSmartInsert`).
+ */
+@Composable
+internal fun OcrConversionDialog(
+    nodeId: String,
+    fileName: String?,
+    initialText: String,
+    svgXml: String,
+    syncClient: EmacsSyncClient,
+    onDismiss: () -> Unit
+) {
+    val isEInk = OnyxEInkBridge.isEInkDevice
+    val scope = rememberCoroutineScope()
+    val connectionState by syncClient.connectionState.collectAsState()
+    var draftText by remember(initialText) { mutableStateOf(initialText) }
+    var userEdited by remember(initialText, svgXml) { mutableStateOf(false) }
+    var isRecognizingTrOcr by remember(svgXml) { mutableStateOf(false) }
+
+    LaunchedEffect(svgXml) {
+        val isConnected = connectionState == ConnectionState.CONNECTED_ADB ||
+            connectionState == ConnectionState.CONNECTED_NETWORK
+        if (svgXml.isNotBlank() && isConnected) {
+            isRecognizingTrOcr = true
+            syncClient.recognizeSvgOcr(svgXml, isBase64 = false) { recognized ->
+                scope.launch(Dispatchers.Main) {
+                    isRecognizingTrOcr = false
+                    val clean = recognized.trim()
+                    if (clean.isNotEmpty() && (!userEdited || draftText.isBlank() || draftText == initialText)) {
+                        draftText = clean
+                    }
+                }
+            }
+            delay(15_000L)
+            isRecognizingTrOcr = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Handwriting OCR — Convert Selection to Org Text",
+                color = if (isEInk) Color.Black else Color(0xFFF1F5F9),
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Review or edit the recognized text before inserting into your Org node:",
+                    color = if (isEInk) Color(0xFF334155) else Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+                if (isRecognizingTrOcr) {
+                    Text(
+                        text = "⏳ Recognizing via TrOCR…",
+                        color = if (isEInk) Color.Black else Color(0xFF38BDF8),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = {
+                        draftText = it
+                        userEdited = true
+                    },
+                    label = { Text("Recognized Text") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                val drawnCheckbox = OcrSmartInsert.parseCheckbox(draftText)
+                val looksLikeMath = OcrSmartInsert.looksLikeMath(draftText)
+                if (drawnCheckbox != null) {
+                    OutlinedButton(
+                        onClick = {
+                            syncClient.insertOcrText(nodeId, drawnCheckbox.text, "checklist", fileName)
+                            onDismiss()
+                        }
+                    ) {
+                        Text("Checkbox detected: add \"${drawnCheckbox.text}\" as checklist item", fontSize = 12.sp)
+                    }
+                } else if (looksLikeMath) {
+                    val latex = OcrSmartInsert.toLatexParagraph(draftText)
+                    OutlinedButton(
+                        onClick = {
+                            syncClient.insertOcrText(nodeId, latex, "paragraph", fileName)
+                            onDismiss()
+                        }
+                    ) {
+                        Text("Math detected: insert $latex", fontSize = 12.sp)
+                    }
+                }
+                if (draftText.isNotBlank() && !looksLikeMath) {
+                    OutlinedButton(
+                        onClick = {
+                            val latex = OcrSmartInsert.toLatexParagraph(draftText)
+                            syncClient.insertOcrText(nodeId, latex, "paragraph", fileName)
+                            onDismiss()
+                        }
+                    ) {
+                        Text("Insert as LaTeX Math \\(…\\)", fontSize = 12.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        if (draftText.isNotBlank()) {
+                            syncClient.insertOcrText(nodeId, draftText.trim(), "checklist", fileName)
+                        }
+                        onDismiss()
+                    }
+                ) {
+                    Text("Insert as Checklist", fontSize = 12.sp)
+                }
+                Button(
+                    onClick = {
+                        if (draftText.isNotBlank()) {
+                            syncClient.insertOcrText(nodeId, draftText.trim(), "paragraph", fileName)
+                        }
+                        onDismiss()
+                    }
+                ) {
+                    Text("Insert as Paragraph", fontSize = 12.sp)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = if (isEInk) Color.Black else Color(0xFF94A3B8))
+            }
+        },
+        containerColor = if (isEInk) Color.White else Color(0xFF1E293B),
+        shape = RoundedCornerShape(12.dp)
+    )
 }

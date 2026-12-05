@@ -18,6 +18,7 @@ class Page;
 class Element;
 class StrokeBuilder;
 class Painter;
+class SvgPainter;
 
 namespace orgwritenotes {
 
@@ -57,6 +58,15 @@ public:
         float originY = 0.0f,
         int dstStrideBytes = 0
     );
+    bool renderTileScaledToPixels(
+        uint8_t* dstPixels,
+        int bmpWidth,
+        int bmpHeight,
+        float originX,
+        float originY,
+        float scale,
+        int dstStrideBytes = 0
+    );
     bool renderDirtyRectToPixels(
         uint8_t* dstPixels,
         int bmpWidth,
@@ -77,6 +87,7 @@ public:
         bool lineDrawing = false,
         float chiselAngle = 45.0f
     );
+    // Canonical tilt units: radians (`tiltX`, `tiltY` in [-pi/2, pi/2]; hypot in [0, pi/2]).
     void beginStroke(float x, float y, float pressure, float tiltX, float tiltY, double timestampMs);
     void moveStroke(float x, float y, float pressure, float tiltX, float tiltY, double timestampMs);
     void moveStrokeBatch(const float* pointsData6, int pointCount);
@@ -87,6 +98,7 @@ public:
         float* outDirtyBounds4 = nullptr,
         bool serializeXml = true
     );
+    void cancelStroke();
 
     // Erasers: Stroke Eraser, Ruled Line Eraser, and Free (Segment/Image) Eraser
     bool eraseAt(float x, float y, float radius, float* outDirtyBounds4 = nullptr);
@@ -211,6 +223,8 @@ public:
     }
     bool hasCustomTemplateNodes() const;
 
+    void beginUndoGroup();
+    void endUndoGroup();
     bool undo();
     bool redo();
     bool canUndo() const;
@@ -259,7 +273,10 @@ private:
     bool m_snapToGrid = false;
     bool m_lineDrawing = false;
     int m_strokeSeq = 0;
+    int m_undoGroupDepth = 0;
 
+    std::unique_ptr<Painter> m_boundsPainter;
+    std::unique_ptr<SvgPainter> m_boundsCalc;
     std::unique_ptr<Document> m_doc;
     Page* m_page = nullptr; // owned by m_doc
     std::vector<Element*> m_selectedElements;

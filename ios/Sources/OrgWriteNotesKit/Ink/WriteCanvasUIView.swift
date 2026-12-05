@@ -182,7 +182,7 @@ public final class WriteCanvasUIView: UIView, UIPencilInteractionDelegate, UIGes
                 maxForce: touch.maximumPossibleForce
             )
             let az = touch.azimuthUnitVector(in: self)
-            let tilt = ApplePencilPhysics.computeTiltDegrees(
+            let tilt = ApplePencilPhysics.computeTiltRadians(
                 altitudeRad: touch.altitudeAngle,
                 azimuthDx: az.dx,
                 azimuthDy: az.dy
@@ -267,14 +267,6 @@ public final class WriteCanvasUIView: UIView, UIPencilInteractionDelegate, UIGes
                 scheduleShapeHoldTimer(at: pagePt)
             }
 
-            let now = CACurrentMediaTime()
-            if now - lastLivePreviewTime >= 0.14 {
-                lastLivePreviewTime = now
-                if let previewCb = onLiveStrokePreview {
-                    previewCb(session.exportSvgzData())
-                }
-            }
-
         case .eraserStroke:
             if session.eraseSegment(from: lastTouchPoint, to: pagePt, radius: eraserRadius) != nil {
                 refreshFullCanvas()
@@ -330,10 +322,10 @@ public final class WriteCanvasUIView: UIView, UIPencilInteractionDelegate, UIGes
             clearWetInkLayers()
             refreshFullCanvas()
             onCanvasSizeChanged?(CGSize(width: result.width, height: result.height))
-            onStrokeCommitted?(session.exportSvgzData())
+            commitSvgzAsync()
 
         case .eraserStroke, .eraserRuledLine, .eraserFreeSegment:
-            onStrokeCommitted?(session.exportSvgzData())
+            commitSvgzAsync()
 
         case .selectRect:
             let rect = CGRect(
@@ -380,12 +372,24 @@ public final class WriteCanvasUIView: UIView, UIPencilInteractionDelegate, UIGes
         activeTouch = nil
     }
 
+    private func commitSvgzAsync() {
+        guard let cb = onStrokeCommitted else { return }
+        let s = session
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = s.exportSvgzData()
+            guard !data.isEmpty else { return }
+            DispatchQueue.main.async {
+                cb(data)
+            }
+        }
+    }
+
     override public func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let active = activeTouch, touches.contains(active) else { return }
         shapeHoldTimer?.invalidate()
         shapeHoldTimer = nil
         if toolState.currentTool == .pen {
-            _ = session.endStroke()
+            session.cancelStroke()
         }
         clearWetInkLayers()
         refreshFullCanvas()
@@ -506,33 +510,52 @@ public final class WriteCanvasUIView: UIView, UIPencilInteractionDelegate, UIGes
 
     // MARK: - Multi-Touch Finger Gestures (Pan, Pinch-Zoom, 2-Finger Undo, 3-Finger Redo)
 
+    private func updateLayerTransformOnly() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pageImageLayer.frame = CGRect(
+            x: panOffset.x,
+            y: panOffset.y,
+            width: CGFloat(session.width) * zoomScale,
+            height: CGFloat(session.height) * zoomScale
+        )
+        CATransaction.commit()
+    }
+
     @objc private func handlePanGesture(_ recognizer: UIPanGestureRecognizer) {
         guard activeTouch == nil else { return }
         let delta = recognizer.translation(in: self)
         recognizer.setTranslation(.zero, in: self)
         panOffset = CGPoint(x: panOffset.x + delta.x, y: panOffset.y + delta.y)
-        refreshFullCanvas()
+        updateLayerTransformOnly()
     }
 
     @objc private func handlePinchGesture(_ recognizer: UIPinchGestureRecognizer) {
         guard activeTouch == nil else { return }
-        let nextZoom = max(0.4, min(4.0, zoomScale * recognizer.scale))
+        let prevZoom = zoomScale
+        let nextZoom = max(0.4, min(4.0, prevZoom * recognizer.scale))
+        let focus = recognizer.location(in: self)
+        let ratio = nextZoom / max(0.1, prevZoom)
+        panOffset = CGPoint(
+            x: focus.x - (focus.x - panOffset.x) * ratio,
+            y: focus.y - (focus.y - panOffset.y) * ratio
+        )
         zoomScale = nextZoom
         recognizer.scale = 1.0
-        refreshFullCanvas()
+        updateLayerTransformOnly()
     }
 
     @objc private func handleTwoFingerUndo(_ recognizer: UITapGestureRecognizer) {
         if session.undo() {
             refreshFullCanvas()
-            onStrokeCommitted?(session.exportSvgzData())
+            commitSvgzAsync()
         }
     }
 
     @objc private func handleThreeFingerRedo(_ recognizer: UITapGestureRecognizer) {
         if session.redo() {
             refreshFullCanvas()
-            onStrokeCommitted?(session.exportSvgzData())
+            commitSvgzAsync()
         }
     }
 

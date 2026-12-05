@@ -52,6 +52,18 @@ class TabletUiState(private val syncClient: EmacsSyncClient) {
     var isPinnedPortrait by mutableStateOf(false)
     var zoomedInkBlockFileName by mutableStateOf<String?>(null)
     var zoomedSourceView by mutableStateOf<WriteCanvasBlockView?>(null)
+    var activeZoomedCanvasView by mutableStateOf<WriteCanvasBlockView?>(null)
+    var isZoomedModalOpen by mutableStateOf(false)
+    var onCloseZoomOverlay: (() -> Unit)? = null
+    var pendingGalleryZoomNodeId: String? = null
+
+    fun clearPendingZoom() {
+        zoomedSourceView = null
+        activeZoomedCanvasView = null
+        zoomedInkBlockFileName = null
+        pendingGalleryZoomNodeId = null
+        isZoomedModalOpen = false
+    }
 
     fun selectTab(tab: Int) {
         activeTab = tab
@@ -94,12 +106,14 @@ class TabletUiState(private val syncClient: EmacsSyncClient) {
 
     fun goBack() {
         if (!canGoBack) return
+        clearPendingZoom()
         cursor -= 1
         navigateToCursor()
     }
 
     fun goForward() {
         if (!canGoForward) return
+        clearPendingZoom()
         cursor += 1
         navigateToCursor()
     }
@@ -127,6 +141,74 @@ class TabletUiState(private val syncClient: EmacsSyncClient) {
         if (chordStage > 0 && now - chordAt > CHORD_TIMEOUT_MS) chordStage = 0
         val code = event.keyCode
         if (isModifierKey(code)) return false
+
+        // When zoomed into a sketch canvas, route canvas editing shortcuts to the active zoomed
+        // WriteCanvasBlockView instead of background node navigation!
+        if (zoomedInkBlockFileName != null) {
+            chordStage = 0
+            if (!event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && code == KeyEvent.KEYCODE_ESCAPE) {
+                if (showCommandPalette) {
+                    showCommandPalette = false
+                    return true
+                }
+                if (!isZoomedModalOpen) {
+                    val closeCb = onCloseZoomOverlay
+                    if (closeCb != null) {
+                        closeCb.invoke()
+                    } else {
+                        clearPendingZoom()
+                    }
+                    return true
+                }
+                return false
+            }
+            if (isZoomedModalOpen || showCommandPalette) {
+                return false
+            }
+            if (!event.isCtrlPressed && !event.isAltPressed &&
+                (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_FORWARD_DEL)
+            ) {
+                activeZoomedCanvasView?.deleteSelectedStrokes()
+                return true
+            }
+            if (event.isCtrlPressed && !event.isAltPressed) {
+                when (code) {
+                    KeyEvent.KEYCODE_Z -> {
+                        if (event.isShiftPressed) {
+                            activeZoomedCanvasView?.performRedo()
+                        } else {
+                            activeZoomedCanvasView?.performUndo()
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_Y -> if (!event.isShiftPressed) {
+                        activeZoomedCanvasView?.performRedo()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_C -> if (!event.isShiftPressed) {
+                        activeZoomedCanvasView?.copySelectedStrokes()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_X -> if (!event.isShiftPressed) {
+                        activeZoomedCanvasView?.cutSelectedStrokes()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_V -> if (!event.isShiftPressed) {
+                        activeZoomedCanvasView?.pasteClipboardStrokes()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_K -> if (!event.isShiftPressed) {
+                        showCommandPalette = !showCommandPalette
+                        return true
+                    }
+                }
+            }
+            // Swallow background navigation shortcuts (Alt+←/→, Ctrl+1..5, Ctrl+N, etc.) while zoomed
+            if (event.isAltPressed || event.isCtrlPressed) {
+                return true
+            }
+            return false
+        }
 
         when (chordStage) {
             1 -> {

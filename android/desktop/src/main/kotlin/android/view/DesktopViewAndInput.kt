@@ -245,6 +245,7 @@ class ScaleGestureDetector(
     var isQuickScaleEnabled: Boolean = false
     var isStylusScaleEnabled: Boolean = false
 
+    private var initialSpan: Float = 0f
     private var prevSpan: Float = 0f
 
     fun onTouchEvent(event: MotionEvent): Boolean {
@@ -252,8 +253,12 @@ class ScaleGestureDetector(
         if (count < 2) {
             if (isInProgress) {
                 isInProgress = false
+                initialSpan = 0f
                 prevSpan = 0f
                 listener.onScaleEnd(this)
+            } else {
+                initialSpan = 0f
+                prevSpan = 0f
             }
             return false
         }
@@ -267,12 +272,13 @@ class ScaleGestureDetector(
 
         when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_DOWN -> {
+                initialSpan = span
                 prevSpan = span
                 scaleFactor = 1f
-                isInProgress = listener.onScaleBegin(this)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!isInProgress && prevSpan > 0f) {
+                if (!isInProgress && initialSpan > 0f && kotlin.math.abs(span - initialSpan) >= 12f) {
+                    prevSpan = span
                     isInProgress = listener.onScaleBegin(this)
                 }
                 if (isInProgress && prevSpan > 1f) {
@@ -280,15 +286,17 @@ class ScaleGestureDetector(
                     if (listener.onScale(this)) {
                         prevSpan = span
                     }
-                } else {
-                    prevSpan = span
                 }
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (isInProgress) {
                     isInProgress = false
+                    initialSpan = 0f
                     prevSpan = 0f
                     listener.onScaleEnd(this)
+                } else {
+                    initialSpan = 0f
+                    prevSpan = 0f
                 }
             }
         }
@@ -348,6 +356,8 @@ class ViewTreeObserver {
 }
 
 open class View(val context: Context) {
+    val resources get() = context.resources
+
     var width: Int = 0
         internal set
     var height: Int = 0

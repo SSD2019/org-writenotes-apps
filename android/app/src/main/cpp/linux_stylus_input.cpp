@@ -1,11 +1,13 @@
 #include "linux_stylus_input.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -48,9 +50,15 @@ static bool containsAny(const std::string& haystack, std::initializer_list<const
 }
 
 struct SharedStylusState {
+    static constexpr size_t kHistoryCapacity = 128;
+
     mutable std::mutex mutex;
     LinuxStylusSnapshot current;
-    std::vector<LinuxStylusSample> historyRing;
+    bool inProximity = false;
+    double lastActivityMonotonicMs = 0.0;
+    std::array<LinuxStylusSample, kHistoryCapacity> historyRing{};
+    size_t historyHead = 0;
+    size_t historyCount = 0;
     std::vector<std::string> deviceNames;
     std::atomic<bool> running{false};
     std::thread x11Thread;
@@ -77,34 +85,52 @@ static void recordStylusEvent(
     float tiltY,
     int buttonMask,
     double timestampMs,
-    bool hasCoords
+    bool hasCoords,
+    bool inProximity = false
 ) {
     auto& st = state();
     std::lock_guard<std::mutex> lock(st.mutex);
-    const double ts = timestampMs > 0.0 ? timestampMs : nowMonotonicMs();
+    const double monoNow = nowMonotonicMs();
+    const double ts = timestampMs > 0.0 ? timestampMs : monoNow;
 
+    constexpr float kHalfPi = 1.57079632679f;
+    // tiltX and tiltY passed to recordStylusEvent are already in radians
+    const float clampedTiltX = std::clamp(tiltX, -kHalfPi, kHalfPi);
+    const float clampedTiltY = std::clamp(tiltY, -kHalfPi, kHalfPi);
+    const float clampedTiltRad = std::clamp(std::hypot(clampedTiltX, clampedTiltY), 0.0f, 1.5708f);
+
+    const bool isStylusOrEraser =
+        (toolType == LINUX_TOOL_TYPE_STYLUS || toolType == LINUX_TOOL_TYPE_ERASER);
+
+    st.inProximity = inProximity;
+    st.current.inProximity = inProximity;
     st.current.toolType = toolType;
     st.current.pressure = std::clamp(pressure, 0.0f, 1.0f);
-    st.current.tiltX = tiltX;
-    st.current.tiltY = tiltY;
-    st.current.tiltRad = std::hypot(tiltX, tiltY);
+    st.current.tiltX = clampedTiltX;
+    st.current.tiltY = clampedTiltY;
+    st.current.tiltRad = clampedTiltRad;
     st.current.buttonMask = buttonMask;
-    if (toolType == LINUX_TOOL_TYPE_STYLUS || toolType == LINUX_TOOL_TYPE_ERASER) {
+    if (isStylusOrEraser) {
         st.current.lastStylusTimestampMs = ts;
+        st.lastActivityMonotonicMs = monoNow;
     }
 
-    if (hasCoords && (toolType == LINUX_TOOL_TYPE_STYLUS || toolType == LINUX_TOOL_TYPE_ERASER)) {
-        if (st.historyRing.size() >= 128) {
-            st.historyRing.erase(st.historyRing.begin());
-        }
+    if (hasCoords && isStylusOrEraser) {
         LinuxStylusSample sample;
         sample.x = x;
         sample.y = y;
         sample.pressure = st.current.pressure;
-        sample.tiltX = tiltX;
-        sample.tiltY = tiltY;
+        sample.tiltX = clampedTiltX;
+        sample.tiltY = clampedTiltY;
         sample.timestampMs = ts;
-        st.historyRing.push_back(sample);
+
+        const size_t writeIdx = (st.historyHead + st.historyCount) % SharedStylusState::kHistoryCapacity;
+        st.historyRing[writeIdx] = sample;
+        if (st.historyCount < SharedStylusState::kHistoryCapacity) {
+            ++st.historyCount;
+        } else {
+            st.historyHead = (st.historyHead + 1) % SharedStylusState::kHistoryCapacity;
+        }
     }
 }
 
@@ -487,8 +513,9 @@ static void x11StylusThreadMain() {
                             prof.lastTiltX,
                             prof.lastTiltY,
                             prof.buttonMask,
-                            static_cast<double>(devEv->time),
-                            /*hasCoords=*/true
+                            nowMonotonicMs(),
+                            /*hasCoords=*/true,
+                            /*inProximity=*/(isStylus && ((prof.buttonMask & LINUX_BUTTON_PRIMARY) != 0 || pressure > 0.001f))
                         );
                     }
                 }
@@ -547,8 +574,9 @@ static void x11StylusThreadMain() {
                             prof.lastTiltX,
                             prof.lastTiltY,
                             prof.buttonMask,
-                            static_cast<double>(rawEv->time),
-                            /*hasCoords=*/false
+                            nowMonotonicMs(),
+                            /*hasCoords=*/false,
+                            /*inProximity=*/(isStylus && ((prof.buttonMask & LINUX_BUTTON_PRIMARY) != 0 || pressure > 0.001f))
                         );
                     }
                 }
@@ -581,8 +609,12 @@ struct EvdevStylusDevice {
     int32_t tiltXMax = 60;
     int32_t tiltYMin = -60;
     int32_t tiltYMax = 60;
+    bool monotonicClock = false;
 
-    int activeTool = LINUX_TOOL_TYPE_STYLUS;
+    int activeTool = LINUX_TOOL_TYPE_MOUSE;
+    bool penInProx = false;
+    bool rubberInProx = false;
+    bool inProximity = false;
     float currentPressure = 0.0f;
     float currentTiltX = 0.0f;
     float currentTiltY = 0.0f;
@@ -633,6 +665,8 @@ static void evdevStylusThreadMain() {
         EvdevStylusDevice dev;
         dev.fd = fd;
         dev.name = std::string(devName) + " (evdev)";
+        int clkId = CLOCK_MONOTONIC;
+        dev.monotonicClock = (ioctl(fd, EVIOCSCLOCKID, &clkId) == 0);
 
         struct input_absinfo absInfo{};
         if (testBit(absBits, ABS_PRESSURE) && ioctl(fd, EVIOCGABS(ABS_PRESSURE), &absInfo) == 0) {
@@ -680,11 +714,25 @@ static void evdevStylusThreadMain() {
             struct input_event ev;
             while (read(dev.fd, &ev, sizeof(ev)) == sizeof(ev)) {
                 if (ev.type == EV_KEY) {
-                    if (ev.code == BTN_TOOL_PEN && ev.value) {
-                        dev.activeTool = LINUX_TOOL_TYPE_STYLUS;
+                    if (ev.code == BTN_TOOL_PEN) {
+                        dev.penInProx = (ev.value != 0);
+                        dev.inProximity = dev.penInProx || dev.rubberInProx;
+                        dev.activeTool = dev.rubberInProx ? LINUX_TOOL_TYPE_ERASER
+                                       : (dev.penInProx ? LINUX_TOOL_TYPE_STYLUS : LINUX_TOOL_TYPE_MOUSE);
+                        if (!dev.inProximity) {
+                            dev.currentPressure = 0.0f;
+                            dev.buttonMask = 0;
+                        }
                         dev.dirty = true;
                     } else if (ev.code == BTN_TOOL_RUBBER) {
-                        dev.activeTool = ev.value ? LINUX_TOOL_TYPE_ERASER : LINUX_TOOL_TYPE_STYLUS;
+                        dev.rubberInProx = (ev.value != 0);
+                        dev.inProximity = dev.penInProx || dev.rubberInProx;
+                        dev.activeTool = dev.rubberInProx ? LINUX_TOOL_TYPE_ERASER
+                                       : (dev.penInProx ? LINUX_TOOL_TYPE_STYLUS : LINUX_TOOL_TYPE_MOUSE);
+                        if (!dev.inProximity) {
+                            dev.currentPressure = 0.0f;
+                            dev.buttonMask = 0;
+                        }
                         dev.dirty = true;
                     } else if (ev.code == BTN_TOUCH) {
                         if (ev.value) dev.buttonMask |= LINUX_BUTTON_PRIMARY;
@@ -722,8 +770,10 @@ static void evdevStylusThreadMain() {
                     }
                 } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && dev.dirty) {
                     dev.dirty = false;
-                    const double ts = static_cast<double>(ev.time.tv_sec) * 1000.0 +
-                                      static_cast<double>(ev.time.tv_usec) / 1000.0;
+                    const double ts = dev.monotonicClock
+                        ? (static_cast<double>(ev.time.tv_sec) * 1000.0 +
+                           static_cast<double>(ev.time.tv_usec) / 1000.0)
+                        : nowMonotonicMs();
                     recordStylusEvent(
                         dev.activeTool,
                         0.0f,
@@ -733,7 +783,8 @@ static void evdevStylusThreadMain() {
                         dev.currentTiltY,
                         dev.buttonMask,
                         ts,
-                        /*hasCoords=*/false
+                        /*hasCoords=*/false,
+                        dev.inProximity
                     );
                 }
             }
@@ -792,17 +843,45 @@ int LinuxStylusInputManager::pollState(
 ) {
     auto& st = state();
     std::lock_guard<std::mutex> lock(st.mutex);
+    const double monoNow = nowMonotonicMs();
+    const bool stylusFresh = st.inProximity ||
+        (st.lastActivityMonotonicMs > 0.0 && (monoNow - st.lastActivityMonotonicMs) <= 700.0);
+
     if (outSnapshot) {
         *outSnapshot = st.current;
-    }
-    int count = 0;
-    if (outHistory && maxHistory > 0 && !st.historyRing.empty()) {
-        count = std::min(static_cast<int>(st.historyRing.size()), maxHistory);
-        const size_t startIdx = st.historyRing.size() - static_cast<size_t>(count);
-        for (int i = 0; i < count; ++i) {
-            outHistory[i] = st.historyRing[startIdx + static_cast<size_t>(i)];
+        if (!stylusFresh) {
+            outSnapshot->inProximity = false;
+            if (outSnapshot->toolType == LINUX_TOOL_TYPE_STYLUS ||
+                outSnapshot->toolType == LINUX_TOOL_TYPE_ERASER) {
+                outSnapshot->toolType = LINUX_TOOL_TYPE_MOUSE;
+            }
+            outSnapshot->pressure = 0.0f;
+            outSnapshot->tiltRad = 0.0f;
+            outSnapshot->tiltX = 0.0f;
+            outSnapshot->tiltY = 0.0f;
+            outSnapshot->buttonMask = 0;
+            outSnapshot->lastStylusTimestampMs = 0.0;
         }
-        st.historyRing.clear();
+    }
+
+    if (!outHistory || maxHistory <= 0) {
+        if (!stylusFresh) {
+            st.historyHead = 0;
+            st.historyCount = 0;
+        }
+        return 0;
+    }
+
+    int count = 0;
+    if (st.historyCount > 0) {
+        count = std::min(static_cast<int>(st.historyCount), maxHistory);
+        const size_t skip = st.historyCount - static_cast<size_t>(count);
+        for (int i = 0; i < count; ++i) {
+            const size_t idx = (st.historyHead + skip + static_cast<size_t>(i)) % SharedStylusState::kHistoryCapacity;
+            outHistory[i] = st.historyRing[idx];
+        }
+        st.historyHead = 0;
+        st.historyCount = 0;
     }
     return count;
 }
@@ -823,7 +902,15 @@ void LinuxStylusInputManager::injectSample(
     int buttonMask,
     double timestampMs
 ) {
-    recordStylusEvent(toolType, x, y, pressure, tiltX, tiltY, buttonMask, timestampMs, /*hasCoords=*/true);
+    // Convert legacy degree test inputs (> 1.6) into canonical radians
+    if (std::hypot(tiltX, tiltY) > 1.6f) {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        tiltX *= kDegToRad;
+        tiltY *= kDegToRad;
+    }
+    const bool inProx = (toolType == LINUX_TOOL_TYPE_STYLUS || toolType == LINUX_TOOL_TYPE_ERASER) &&
+                        (pressure > 0.0f || buttonMask != 0);
+    recordStylusEvent(toolType, x, y, pressure, tiltX, tiltY, buttonMask, timestampMs, /*hasCoords=*/true, inProx);
 }
 
 } // namespace orgwritenotes
@@ -854,17 +941,36 @@ Java_com_orgwritenotes_ink_LinuxStylusBridge_nativePollStylusState(
     if (outHistoryFlat6) {
         maxReq = std::min<int>(MAX_HIST, env->GetArrayLength(outHistoryFlat6) / 6);
     }
-    int histCount = orgwritenotes::LinuxStylusInputManager::instance().pollState(&snap, hist, maxReq);
+    int histCount = orgwritenotes::LinuxStylusInputManager::instance().pollState(
+        &snap,
+        outHistoryFlat6 ? hist : nullptr,
+        maxReq
+    );
 
     if (outState8 && env->GetArrayLength(outState8) >= 8) {
+        const double nowMs = orgwritenotes::nowMonotonicMs();
+        const bool isActive = snap.inProximity ||
+            (snap.lastStylusTimestampMs > 0.0 &&
+             (snap.toolType == orgwritenotes::LINUX_TOOL_TYPE_STYLUS ||
+              snap.toolType == orgwritenotes::LINUX_TOOL_TYPE_ERASER));
+        // Store relative positive age/freshness ms in s[6] so float32 never loses precision on uptime
+        // and drops to 0.0f once out of proximity & past the 700ms palm/proximity window.
+        const jfloat recentScore = isActive
+            ? static_cast<jfloat>(std::max(1.0, 700.0 - std::clamp(nowMs - snap.lastStylusTimestampMs, 0.0, 699.0)))
+            : 0.0f;
+        const int reportedTool = isActive
+            ? snap.toolType
+            : (snap.toolType == orgwritenotes::LINUX_TOOL_TYPE_FINGER
+                ? orgwritenotes::LINUX_TOOL_TYPE_FINGER
+                : orgwritenotes::LINUX_TOOL_TYPE_MOUSE);
         jfloat s[8] = {
-            static_cast<jfloat>(snap.toolType),
-            snap.pressure,
-            snap.tiltRad,
-            snap.tiltX,
-            snap.tiltY,
-            static_cast<jfloat>(snap.buttonMask),
-            static_cast<jfloat>(snap.lastStylusTimestampMs),
+            static_cast<jfloat>(reportedTool),
+            isActive ? snap.pressure : 0.0f,
+            isActive ? snap.tiltRad : 0.0f,
+            isActive ? snap.tiltX : 0.0f,
+            isActive ? snap.tiltY : 0.0f,
+            isActive ? static_cast<jfloat>(snap.buttonMask) : 0.0f,
+            recentScore,
             static_cast<jfloat>(snap.detectedDeviceCount)
         };
         env->SetFloatArrayRegion(outState8, 0, 8, s);
@@ -872,13 +978,14 @@ Java_com_orgwritenotes_ink_LinuxStylusBridge_nativePollStylusState(
 
     if (histCount > 0 && outHistoryFlat6) {
         jfloat flat[MAX_HIST * 6];
+        const double baseTs = hist[0].timestampMs;
         for (int i = 0; i < histCount; ++i) {
             flat[i * 6 + 0] = hist[i].x;
             flat[i * 6 + 1] = hist[i].y;
             flat[i * 6 + 2] = hist[i].pressure;
             flat[i * 6 + 3] = hist[i].tiltX;
             flat[i * 6 + 4] = hist[i].tiltY;
-            flat[i * 6 + 5] = static_cast<jfloat>(hist[i].timestampMs);
+            flat[i * 6 + 5] = static_cast<jfloat>(std::max(0.0, hist[i].timestampMs - baseTs));
         }
         env->SetFloatArrayRegion(outHistoryFlat6, 0, histCount * 6, flat);
     }
@@ -890,12 +997,17 @@ Java_com_orgwritenotes_ink_LinuxStylusBridge_nativeGetDetectedDevices(JNIEnv* en
     auto names = orgwritenotes::LinuxStylusInputManager::instance().getDetectedDevices();
     jclass strCls = env->FindClass("java/lang/String");
     if (!strCls) return nullptr;
-    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(names.size()), strCls, env->NewStringUTF(""));
+    jstring emptyStr = env->NewStringUTF("");
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(names.size()), strCls, emptyStr);
+    if (emptyStr) env->DeleteLocalRef(emptyStr);
+    env->DeleteLocalRef(strCls);
     if (!arr) return nullptr;
     for (size_t i = 0; i < names.size(); ++i) {
         jstring s = env->NewStringUTF(names[i].c_str());
-        env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
-        env->DeleteLocalRef(s);
+        if (s) {
+            env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
+            env->DeleteLocalRef(s);
+        }
     }
     return arr;
 }

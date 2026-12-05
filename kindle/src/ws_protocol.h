@@ -15,6 +15,7 @@ struct OrgNodeSummary {
     std::string todoKeyword;
     std::string scheduled;
     std::string agendaLabel;
+    std::string sketchFileName;
     int level       = 1;
     int sketchCount = 0;
 };
@@ -60,7 +61,8 @@ struct GoldenFixtureData {
     InkCommitPayload inkCommit;
 };
 
-// Base64 helpers for .svgz wire transport
+// Base64 & JSON escape helpers for .svgz wire transport
+std::string jsonEscape(const std::string& s);
 std::string base64Encode(const uint8_t* data, size_t len);
 std::vector<uint8_t> base64Decode(const std::string& encoded);
 
@@ -75,6 +77,7 @@ std::string buildSessionHelloJson(
 
 std::string buildOutlineListJson(int id);
 std::string buildNodeListJson(int id, const std::string& filter = "buffer_outline", const std::string& query = "");
+std::string buildListGalleryJson(int id, bool omitBytes = true);
 std::string buildNodeGetJson(int id, const std::string& nodeId);
 std::string buildInsertInkBlockJson(int id, const std::string& nodeId, int width = 1200, int height = 600, int xRuling = 0, int yRuling = 48);
 std::string buildAgendaListJson(int id, const std::string& span = "week");
@@ -95,6 +98,7 @@ std::string extractJsonObjectField(const std::string& json, const std::string& k
 std::vector<std::string> extractJsonArrayObjects(const std::string& json, const std::string& key);
 bool parseNodeSnapshotJson(const std::string& snapshotObjJson, OrgNodeSnapshotData* outSnapshot);
 std::vector<OrgNodeSummary> parseNodeSummariesJson(const std::string& responseJson);
+std::vector<OrgNodeSummary> parseGallerySummariesJson(const std::string& responseJson);
 bool parseGoldenFixtureFile(const std::string& filePath, GoldenFixtureData* outFixture);
 
 // Persistent Offline Sync Queue + RFC 6455 WebSocket Client
@@ -110,8 +114,9 @@ public:
     void disconnect();
     bool isConnected() const { return m_sockFd >= 0 && m_authenticated; }
 
-    // Fetch outline/pushed nodes and node snapshots from the Emacs server
+    // Fetch outline/pushed nodes, gallery sketches, and node snapshots from the Emacs server
     bool fetchNodeList(const std::string& filter, std::vector<OrgNodeSummary>* outNodes);
+    bool fetchGalleryList(std::vector<OrgNodeSummary>* outNodes);
     bool fetchNodeSnapshot(const std::string& nodeId, OrgNodeSnapshotData* outSnapshot);
     bool insertInkBlock(
         const std::string& nodeId,
@@ -154,11 +159,15 @@ public:
     void setKnownEtagForFile(const std::string& fileName, const std::string& etag);
 
 private:
+    bool readSocketBytesExact(uint8_t* dst, size_t len, int timeoutMs);
     bool sendWebSocketTextFrame(const std::string& text);
     bool receiveWebSocketTextFrame(std::string* outText, int timeoutMs = 3000);
     bool sendRpcRequest(int id, const std::string& requestJson, std::string* outResponseJson, int timeoutMs = 3000);
     std::string queueFilePath() const;
+    std::string etagsFilePath() const;
     bool saveQueuedCommits(const std::vector<InkCommitPayload>& items) const;
+    void loadKnownEtags();
+    bool saveKnownEtags() const;
 
     std::string m_queueDir;
     std::string m_host  = "127.0.0.1";
@@ -170,6 +179,8 @@ private:
     int m_sockFd        = -1;
     bool m_authenticated = false;
     int m_nextRpcId     = 1;
+    std::vector<uint8_t> m_rxPreBuffer;
+    size_t m_rxPreOffset = 0;
     std::vector<std::string> m_conflicts;
     std::vector<std::string> m_pendingNotifications;
     std::map<std::string, std::string> m_knownEtags;

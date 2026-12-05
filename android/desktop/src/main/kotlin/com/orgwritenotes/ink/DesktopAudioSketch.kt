@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 import javax.sound.sampled.AudioFileFormat
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioInputStream
@@ -60,6 +62,7 @@ data class AudioSession(
 object AudioSketchRecorder {
     private var targetLine: TargetDataLine? = null
     private var activeClip: Clip? = null
+    private var activeSession: AudioSession? = null
     private var currentFile: File? = null
     private var currentSketch: String? = null
     private var startElapsed = 0L
@@ -71,13 +74,39 @@ object AudioSketchRecorder {
 
     private fun dir(context: Context) = File(context.filesDir, "audio").apply { mkdirs() }
 
+    private fun sketchStem(sketch: String): String = sketch.substringBeforeLast('.')
+
     private fun indexFile(context: Context, sketch: String) =
-        File(dir(context), sketch.substringBeforeLast('.') + ".sessions.json")
+        File(dir(context), "${sketchStem(sketch)}.sessions.json")
+
+    private fun writeIndexAtomically(idx: File, content: String) {
+        val parent = idx.parentFile?.apply { mkdirs() } ?: return
+        val tmp = File(parent, "${idx.name}.${UUID.randomUUID()}.tmp")
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(idx)) {
+                FileOutputStream(idx).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
 
     @Synchronized
     fun start(context: Context, sketch: String): Boolean {
         if (targetLine != null) return false
-        val file = File(dir(context), sketch.substringBeforeLast('.') + "-${System.currentTimeMillis()}.wav")
+        val file = File(dir(context), "${sketchStem(sketch)}-${System.currentTimeMillis()}.wav")
         return try {
             val format = AudioFormat(16000f, 16, 1, true, false)
             val info = DataLine.Info(TargetDataLine::class.java, format)
@@ -128,6 +157,8 @@ object AudioSketchRecorder {
             line.close()
         }.isSuccess
         targetLine = null
+        currentFile = null
+        currentSketch = null
         _recording.value = false
         if (!stopped || file == null || sketch == null) {
             file?.delete()
@@ -141,27 +172,29 @@ object AudioSketchRecorder {
             strokeOffsetsMs = strokeOffsets.toList()
         )
         val idx = indexFile(context, sketch)
-        val arr = runCatching { JSONArray(idx.readText()) }.getOrDefault(JSONArray())
+        val arr = runCatching { JSONArray(idx.readText(Charsets.UTF_8)) }.getOrDefault(JSONArray())
         arr.put(session.toJson())
-        idx.writeText(arr.toString())
+        runCatching { writeIndexAtomically(idx, arr.toString()) }
         return session
     }
 
+    @Synchronized
     fun sessions(context: Context, sketch: String): List<AudioSession> {
         val idx = indexFile(context, sketch)
         if (!idx.exists()) return emptyList()
         return runCatching {
-            val arr = JSONArray(idx.readText())
+            val arr = JSONArray(idx.readText(Charsets.UTF_8))
             (0 until arr.length()).map { AudioSession.fromJson(arr.getJSONObject(it)) }
                 .filter { File(it.audioPath).exists() }
         }.getOrDefault(emptyList())
     }
 
-    fun play(session: AudioSession, fromMs: Long = 0L, onDone: () -> Unit = {}) {
+    @Synchronized
+    fun play(session: AudioSession, fromMs: Long = 0L, onDone: () -> Unit = {}): Boolean {
         stopPlayback()
         val f = File(session.audioPath)
-        if (!f.exists()) return
-        try {
+        if (!f.exists()) return false
+        return try {
             val ais = AudioSystem.getAudioInputStream(f)
             val clip = AudioSystem.getClip()
             clip.open(ais)
@@ -170,31 +203,121 @@ object AudioSketchRecorder {
             }
             clip.addLineListener { ev ->
                 if (ev.type == LineEvent.Type.STOP) {
-                    stopPlayback()
-                    onDone()
+                    var matched = false
+                    synchronized(this@AudioSketchRecorder) {
+                        if (activeClip === clip) {
+                            stopPlayback()
+                            matched = true
+                        }
+                    }
+                    if (matched) onDone()
                 }
             }
-            clip.start()
             activeClip = clip
+            activeSession = session
+            clip.start()
+            true
         } catch (_: Exception) {
             stopPlayback()
+            onDone()
+            false
         }
     }
 
+    @Synchronized
+    fun deleteSession(context: Context, session: AudioSession): Boolean {
+        if (activeSession?.audioPath == session.audioPath) {
+            stopPlayback()
+        }
+        val audioFile = File(session.audioPath)
+        val fileDeleted = !audioFile.exists() || runCatching { audioFile.delete() }.getOrDefault(false)
+        val idx = indexFile(context, session.sketch)
+        var removedFromIndex = false
+        if (idx.exists()) {
+            runCatching {
+                val arr = JSONArray(idx.readText(Charsets.UTF_8))
+                val kept = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val parsed = AudioSession.fromJson(obj)
+                    if (parsed.audioPath == session.audioPath ||
+                        (parsed.sketch == session.sketch && parsed.startedAtEpochMs == session.startedAtEpochMs)
+                    ) {
+                        removedFromIndex = true
+                    } else {
+                        kept.put(obj)
+                    }
+                }
+                if (kept.length() == 0) {
+                    idx.delete()
+                } else {
+                    writeIndexAtomically(idx, kept.toString())
+                }
+            }
+        }
+        return fileDeleted || removedFromIndex
+    }
+
+    @Synchronized
+    fun deleteAllForSketch(context: Context, sketch: String) {
+        if (_recording.value && currentSketch == sketch) {
+            val line = targetLine
+            val f = currentFile
+            targetLine = null
+            currentFile = null
+            currentSketch = null
+            _recording.value = false
+            runCatching { line?.stop() }
+            runCatching { line?.close() }
+            runCatching { f?.delete() }
+        }
+        if (activeSession?.sketch == sketch) {
+            stopPlayback()
+        }
+        val idx = indexFile(context, sketch)
+        if (idx.exists()) {
+            runCatching {
+                val arr = JSONArray(idx.readText(Charsets.UTF_8))
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val path = obj.optString("audioPath", "")
+                    if (path.isNotEmpty()) {
+                        runCatching { File(path).delete() }
+                    }
+                }
+            }
+            runCatching { idx.delete() }
+        }
+        val audioDir = File(context.filesDir, "audio")
+        if (audioDir.exists()) {
+            val prefix = "${sketchStem(sketch)}-"
+            val idxPrefix = "${sketchStem(sketch)}.sessions.json"
+            audioDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith(prefix) || f.name.startsWith(idxPrefix)) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+    }
+
+    @Synchronized
     fun positionMs(): Long = activeClip?.let { it.microsecondPosition / 1000L } ?: 0L
 
+    @Synchronized
     fun isPlaying(): Boolean = activeClip?.isRunning == true
 
+    @Synchronized
     fun seekTo(ms: Long) {
         activeClip?.microsecondPosition = ms.coerceAtLeast(0L) * 1000L
     }
 
+    @Synchronized
     fun stopPlayback() {
-        activeClip?.let {
-            runCatching { it.stop() }
-            runCatching { it.close() }
-        }
+        val clip = activeClip
         activeClip = null
+        activeSession = null
+        if (clip == null) return
+        runCatching { clip.stop() }
+        runCatching { clip.close() }
     }
 }
-

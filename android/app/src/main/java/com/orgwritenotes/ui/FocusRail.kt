@@ -43,6 +43,7 @@ private val RAIL_TABS = listOf(
 internal fun FocusRail(
     ui: TabletUiState,
     connectionState: ConnectionState,
+    conflictCount: Int = 0,
     onExitFocus: () -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
@@ -71,9 +72,8 @@ internal fun FocusRail(
         RailButton(label = "›", description = "Next heading", enabled = ui.canGoForward, onClick = { ui.goForward() })
         RailButton(label = "⌘", description = "Command palette", onClick = { ui.showCommandPalette = true })
         RailButton(label = "＋", description = "New heading", onClick = { ui.showNewNodeDialog = true })
-        val conflicts = syncConflictCount.intValue
-        if (conflicts > 0) {
-            RailButton(label = "⚠$conflicts", description = "Resolve $conflicts sketch conflicts", selected = true, onClick = { ui.showConflictDialog = true })
+        if (conflictCount > 0) {
+            RailButton(label = "⚠$conflictCount", description = "Resolve $conflictCount sketch conflicts", selected = true, onClick = { ui.showConflictDialog = true })
         }
         Spacer(modifier = Modifier.weight(1f))
         Box(

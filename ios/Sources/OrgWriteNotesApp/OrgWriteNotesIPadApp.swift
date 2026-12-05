@@ -39,8 +39,11 @@ public struct IPadMainWorkspaceView: View {
     @State private var penWidth: Float = 2.8
     @State private var penTipType: WritePenTipType = .round
     @State private var stylusOnlyMode: Bool = true
-    @State private var zoomedSketchNode: OrgBlockNode?
     @State private var standaloneSession = WriteSessionBridge(width: 1200, height: 800, xRuling: 0, yRuling: 40)
+    @State private var blockSessions: [String: WriteSessionBridge] = [:]
+    @State private var loadedSvgzByKey: [String: String] = [:]
+    @State private var activeSessionKey: String?
+    @State private var refreshTick: Int = 0
     @State private var showRadialPalette: Bool = false
     @State private var radialPalettePosition: CGPoint = CGPoint(x: 400, y: 300)
 
@@ -61,6 +64,21 @@ public struct IPadMainWorkspaceView: View {
         self.syncClient = syncClient
         self._connectionConfig = connectionConfig
         self._showConnectSheet = showConnectSheet
+    }
+
+    private var activeTargetSession: WriteSessionBridge {
+        if let key = activeSessionKey, let s = blockSessions[key] {
+            return s
+        }
+        if let firstInk = syncClient.snapshot.blocks.first(where: { $0.type == "ink_canvas" }),
+           let s = blockSessions[sessionKey(for: firstInk)] {
+            return s
+        }
+        return standaloneSession
+    }
+
+    private func sessionKey(for block: OrgBlockNode) -> String {
+        "\(block.nodeId)::\(block.fileName ?? block.blockId)"
     }
 
     public var body: some View {
@@ -84,19 +102,47 @@ public struct IPadMainWorkspaceView: View {
                     }
                 }
 
-                Section("Outline (\(syncClient.snapshot.title))") {
-                    ForEach(syncClient.snapshot.blocks.filter { $0.type == "heading" }) { heading in
-                        HStack {
-                            Text(String(repeating: "• ", count: max(0, (heading.level ?? 1) - 1)) + (heading.title ?? ""))
-                                .font(.subheadline)
-                            Spacer()
-                            if let todo = heading.todoState {
-                                Text(todo)
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.blue.opacity(0.15))
-                                    .cornerRadius(4)
+                Section("Outline") {
+                    if syncClient.outlineNodes.isEmpty {
+                        Text("No outline headings loaded")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(syncClient.outlineNodes) { item in
+                            Button(action: { syncClient.fetchNode(nodeId: item.nodeId) }) {
+                                HStack {
+                                    Text(String(repeating: "  ", count: max(0, item.level - 1)) + item.title)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                    if let todo = item.todoKeyword {
+                                        Text(todo)
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.15))
+                                            .cornerRadius(4)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !syncClient.agendaNodes.isEmpty {
+                    Section("Today's Agenda") {
+                        ForEach(syncClient.agendaNodes) { item in
+                            Button(action: { syncClient.fetchNode(nodeId: item.nodeId) }) {
+                                HStack {
+                                    if let label = item.agendaLabel {
+                                        Text(label)
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Text(item.title)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+                                }
                             }
                         }
                     }
@@ -108,8 +154,7 @@ public struct IPadMainWorkspaceView: View {
                 VStack(spacing: 0) {
                     pencilToolbar
                     Divider()
-                    if syncClient.snapshot.blocks.isEmpty {
-                        // Standalone / Quick Scratchpad canvas when not yet connected to an Org buffer
+                    if syncClient.snapshot.nodeId.isEmpty {
                         #if canImport(UIKit)
                         WriteCanvasSwiftUIView(
                             session: standaloneSession,
@@ -124,12 +169,30 @@ public struct IPadMainWorkspaceView: View {
                                 showRadialPalette.toggle()
                             }
                         )
+                        .id(refreshTick)
                         #else
                         Text("Standalone Write Session Ready (\(standaloneSession.width)x\(standaloneSession.height))")
                         #endif
                     } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 16) {
+                                HStack {
+                                    if let todo = syncClient.snapshot.todoKeyword {
+                                        Text(todo)
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color.blue.opacity(0.18))
+                                            .cornerRadius(6)
+                                    }
+                                    Text(syncClient.snapshot.title)
+                                        .font(.title2.bold())
+                                    Spacer()
+                                    Button("+ Sketch") {
+                                        syncClient.insertInkBlock(nodeId: syncClient.snapshot.nodeId)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                                 ForEach(syncClient.snapshot.blocks) { block in
                                     blockRow(for: block)
                                 }
@@ -148,7 +211,9 @@ public struct IPadMainWorkspaceView: View {
             }
             .sheet(item: Binding(
                 get: { syncClient.activeConflict.map { ConflictWrapper(info: $0) } },
-                set: { _ in }
+                set: { newVal in
+                    if newVal == nil { syncClient.dismissConflict() }
+                }
             )) { wrapper in
                 conflictResolutionSheet(wrapper.info)
             }
@@ -224,10 +289,20 @@ public struct IPadMainWorkspaceView: View {
 
                 Divider().frame(height: 24)
 
-                Button(action: { _ = standaloneSession.undo() }) {
+                Button(action: {
+                    let target = activeTargetSession
+                    if target.undo() {
+                        refreshTick += 1
+                    }
+                }) {
                     Image(systemName: "arrow.uturn.backward")
                 }
-                Button(action: { _ = standaloneSession.redo() }) {
+                Button(action: {
+                    let target = activeTargetSession
+                    if target.redo() {
+                        refreshTick += 1
+                    }
+                }) {
                     Image(systemName: "arrow.uturn.forward")
                 }
             }
@@ -243,15 +318,50 @@ public struct IPadMainWorkspaceView: View {
             Text(block.title ?? "")
                 .font(block.level == 1 ? .title : (block.level == 2 ? .title2 : .headline))
                 .padding(.top, 8)
-        case "ink":
+        case "checklist":
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(block.checklistItems ?? []) { item in
+                    Button(action: {
+                        syncClient.toggleCheckbox(nodeId: block.nodeId, item: item)
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.state == "checked" ? "checkmark.square.fill" : "square")
+                                .foregroundColor(item.state == "checked" ? .accentColor : .secondary)
+                            Text(item.text)
+                                .strikethrough(item.state == "checked")
+                                .foregroundColor(.primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(12)
+            .background(Color.secondary.opacity(0.08))
+            .cornerRadius(8)
+        case "code_block":
+            VStack(alignment: .leading, spacing: 6) {
+                if let lang = block.language, !lang.isEmpty {
+                    Text(lang.uppercased())
+                        .font(.caption2.monospaced().bold())
+                        .foregroundColor(.secondary)
+                }
+                Text(block.text ?? "")
+                    .font(.system(.callout, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .background(Color.secondary.opacity(0.1))
+            .cornerRadius(8)
+        case "ink_canvas":
+            let key = sessionKey(for: block)
+            let blockSession = cachedOrCreatedSession(for: block, key: key)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label(block.fileName ?? "sketch.svgz", systemImage: "ApplePencil")
+                    Label(block.fileName ?? "sketch.svgz", systemImage: "pencil.and.outline")
                         .font(.caption.monospaced())
                         .foregroundColor(.secondary)
                     Spacer()
                 }
-                let blockSession = makeSession(for: block)
                 #if canImport(UIKit)
                 WriteCanvasSwiftUIView(
                     session: blockSession,
@@ -261,27 +371,24 @@ public struct IPadMainWorkspaceView: View {
                     penTipType: $penTipType,
                     stylusOnlyMode: $stylusOnlyMode,
                     onCommit: { svgzData in
+                        activeSessionKey = key
+                        let latestBlock = syncClient.snapshot.blocks.first(where: { $0.fileName == block.fileName }) ?? block
                         syncClient.commitInk(
-                            nodeId: block.nodeId,
-                            fileName: block.fileName ?? "sketch.svgz",
+                            nodeId: latestBlock.nodeId,
+                            fileName: latestBlock.fileName ?? "sketch.svgz",
                             svgzData: svgzData,
-                            baseEtag: block.etag,
+                            baseEtag: latestBlock.etag,
                             width: blockSession.width,
                             height: blockSession.height
                         )
                     },
-                    onLivePreview: { svgzData in
-                        syncClient.sendLivePreview(
-                            nodeId: block.nodeId,
-                            fileName: block.fileName ?? "sketch.svgz",
-                            svgzData: svgzData
-                        )
-                    },
                     onRadialMenu: { pt in
+                        activeSessionKey = key
                         radialPalettePosition = pt
                         showRadialPalette.toggle()
                     }
                 )
+                .id("\(key):\(refreshTick)")
                 .frame(height: CGFloat(block.height ?? 420))
                 .cornerRadius(10)
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
@@ -293,17 +400,35 @@ public struct IPadMainWorkspaceView: View {
         }
     }
 
-    private func makeSession(for block: OrgBlockNode) -> WriteSessionBridge {
-        let s = WriteSessionBridge(
-            width: block.width ?? 1080,
-            height: block.height ?? 420,
-            xRuling: 0,
-            yRuling: 40
+    private func cachedOrCreatedSession(for block: OrgBlockNode, key: String) -> WriteSessionBridge {
+        if let existing = blockSessions[key] {
+            if let b64 = block.svgzBase64, !b64.isEmpty, loadedSvgzByKey[key] != b64,
+               let data = Data(base64Encoded: b64) {
+                _ = existing.loadSvgzData(data)
+                DispatchQueue.main.async {
+                    self.loadedSvgzByKey[key] = b64
+                }
+            }
+            return existing
+        }
+        let created = WriteSessionBridge(
+            width: block.width ?? 1200,
+            height: block.height ?? 600,
+            xRuling: block.xRuling ?? 0,
+            yRuling: block.yRuling ?? 40
         )
         if let b64 = block.svgzBase64, let data = Data(base64Encoded: b64) {
-            _ = s.loadSvgzData(data)
+            _ = created.loadSvgzData(data)
         }
-        return s
+        DispatchQueue.main.async {
+            if self.blockSessions[key] == nil {
+                self.blockSessions[key] = created
+                if let b64 = block.svgzBase64 {
+                    self.loadedSvgzByKey[key] = b64
+                }
+            }
+        }
+        return created
     }
 
     private var radialMenuOverlay: some View {
@@ -330,11 +455,11 @@ public struct IPadMainWorkspaceView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Connect iPad to Emacs")
                 .font(.title2.bold())
-            Text("Connect via USB (`iproxy 9876 9876` -> 127.0.0.1:9876) or Wi-Fi / Tailscale LAN IP.")
+            Text("Connect over Wi-Fi / Tailscale LAN IP or scan the pairing QR from `M-x org-writenotes-connect-ipad`.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
-            TextField("Host (e.g. 127.0.0.1 or 192.168.1.50)", text: $connectionConfig.host)
+            TextField("Host or QR JSON (e.g. 192.168.1.50)", text: $connectionConfig.host)
                 .textFieldStyle(.roundedBorder)
             TextField("Token (from M-x org-writenotes-connect-ipad)", text: $connectionConfig.token)
                 .textFieldStyle(.roundedBorder)
@@ -343,6 +468,11 @@ public struct IPadMainWorkspaceView: View {
                 Button("Cancel") { showConnectSheet = false }
                 Spacer()
                 Button("Connect") {
+                    if let parsed = ConnectionConfig.parse(urlOrString: connectionConfig.host) {
+                        var effective = parsed
+                        if effective.token.isEmpty { effective.token = connectionConfig.token }
+                        connectionConfig = effective
+                    }
                     syncClient.connect(config: connectionConfig)
                     showConnectSheet = false
                 }
@@ -362,14 +492,29 @@ public struct IPadMainWorkspaceView: View {
                 .foregroundColor(.secondary)
             HStack(spacing: 16) {
                 Button("Keep Emacs Version") {
-                    syncClient.resolveConflict(nodeId: info.nodeId, fileName: info.fileName, choice: "emacs")
+                    syncClient.resolveConflict(
+                        nodeId: info.nodeId,
+                        fileName: info.fileName,
+                        conflictFile: info.conflictFile,
+                        choice: "emacs"
+                    )
                 }
                 .buttonStyle(.bordered)
 
                 Button("Keep iPad Version") {
-                    syncClient.resolveConflict(nodeId: info.nodeId, fileName: info.fileName, choice: "tablet")
+                    syncClient.resolveConflict(
+                        nodeId: info.nodeId,
+                        fileName: info.fileName,
+                        conflictFile: info.conflictFile,
+                        choice: "tablet"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
+
+                Button("Later") {
+                    syncClient.dismissConflict()
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(24)
@@ -378,7 +523,7 @@ public struct IPadMainWorkspaceView: View {
 
 private struct ConflictWrapper: Identifiable {
     let info: SketchConflictInfo
-    var id: String { "\(info.nodeId):\(info.fileName)" }
+    var id: String { "\(info.nodeId):\(info.fileName):\(info.conflictFile)" }
 }
 #else
 @main
@@ -389,4 +534,3 @@ public struct OrgWriteNotesIPadApp {
     }
 }
 #endif
-

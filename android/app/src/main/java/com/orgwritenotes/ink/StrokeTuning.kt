@@ -1,6 +1,8 @@
 package com.orgwritenotes.ink
 
 import android.content.Context
+import kotlin.math.PI
+import kotlin.math.hypot
 import kotlin.math.pow
 
 /**
@@ -13,7 +15,7 @@ object StrokeTuning {
     /** 0.5 (soft: light pressure gives thicker ink) … 2.0 (firm). 1.0 = linear. */
     @Volatile var pressureGamma: Float = 1.0f
 
-    /** 0 = raw input, up to 0.85 = heavy exponential smoothing. */
+    /** 0 = raw input, up to 0.85 = heavy adaptive 1€ / EMA smoothing. */
     @Volatile var smoothing: Float = 0.0f
 
     /** When false, stylus tilt is ignored (nib shape stays constant). */
@@ -39,32 +41,111 @@ object StrokeTuning {
             .apply()
     }
 
-    /** Exponential moving-average smoother for one stroke. */
+    /**
+     * Adaptive 1€ Filter (Casiez, Roussel, Vogel, CHI 2012) for one stroke when valid sample
+     * timestamps (`timestampMs >= 0.0` and `dt in 0.1..200.0`) are provided, with seamless fallback
+     * to exponential moving average (EMA) when `timestampMs < 0.0`.
+     *
+     * Maps [smoothing] in `(0..0.85]` to `minCutoff` and `beta` so slow careful strokes have strong
+     * tremor/jitter suppression while fast handwriting has near-zero phase lag.
+     */
     class Smoother {
+        companion object {
+            private const val D_CUTOFF_HZ = 1.0
+            private const val MAX_SMOOTHING = 0.85f
+
+            private fun oneEuroAlpha(dtSec: Double, cutoffHz: Double): Double {
+                val tau = 1.0 / (2.0 * PI * cutoffHz.coerceAtLeast(0.01))
+                return 1.0 / (1.0 + tau / dtSec)
+            }
+        }
+
         var sx = 0f
             private set
         var sy = 0f
             private set
 
-        fun reset(x: Float, y: Float) {
+        private var prevRawX = 0f
+        private var prevRawY = 0f
+        private var edx = 0.0
+        private var edy = 0.0
+        private var hasDerivative = false
+        private var lastTimestampMs = -1.0
+
+        @JvmOverloads
+        fun reset(x: Float, y: Float, timestampMs: Double = -1.0) {
             sx = x
             sy = y
+            prevRawX = x
+            prevRawY = y
+            edx = 0.0
+            edy = 0.0
+            hasDerivative = false
+            lastTimestampMs = timestampMs
         }
 
         /** Updates [sx] and [sy] in-place without allocating a Pair. */
-        fun update(x: Float, y: Float) {
-            val a = smoothing
+        @JvmOverloads
+        fun update(x: Float, y: Float, timestampMs: Double = -1.0) {
+            val a = smoothing.coerceIn(0f, MAX_SMOOTHING)
             if (a <= 0f) {
                 sx = x
                 sy = y
-            } else {
-                sx = sx * a + x * (1f - a)
-                sy = sy * a + y * (1f - a)
+                prevRawX = x
+                prevRawY = y
+                if (timestampMs >= 0.0) {
+                    lastTimestampMs = timestampMs
+                }
+                return
             }
+
+            if (timestampMs >= 0.0) {
+                val prevTs = lastTimestampMs
+                lastTimestampMs = timestampMs
+                val dtMs = if (prevTs >= 0.0) timestampMs - prevTs else -1.0
+                if (dtMs in 0.1..200.0) {
+                    val dtSec = dtMs / 1000.0
+                    val rawDx = (x - prevRawX) / dtSec
+                    val rawDy = (y - prevRawY) / dtSec
+                    val alphaD = oneEuroAlpha(dtSec, D_CUTOFF_HZ)
+                    if (!hasDerivative) {
+                        edx = rawDx
+                        edy = rawDy
+                        hasDerivative = true
+                    } else {
+                        edx = alphaD * rawDx + (1.0 - alphaD) * edx
+                        edy = alphaD * rawDy + (1.0 - alphaD) * edy
+                    }
+                    val speed = hypot(edx, edy)
+                    val norm = (a / MAX_SMOOTHING).toDouble()
+                    // Heavy smoothing -> minCutoff ~0.75 Hz (silky slow strokes), beta ~0.028 (crisp fast strokes)
+                    val minCutoff = 10.0 - 9.25 * norm
+                    val beta = 0.045 - 0.017 * norm
+                    val cutoff = minCutoff + beta * speed
+                    val alpha = oneEuroAlpha(dtSec, cutoff).toFloat()
+                    sx += alpha * (x - sx)
+                    sy += alpha * (y - sy)
+                    prevRawX = x
+                    prevRawY = y
+                    return
+                }
+                hasDerivative = false
+            }
+
+            // EMA fallback when timestampMs < 0 (or outside 0.1..200.0 ms interval)
+            sx = sx * a + x * (1f - a)
+            sy = sy * a + y * (1f - a)
+            prevRawX = x
+            prevRawY = y
         }
 
         fun apply(x: Float, y: Float): Pair<Float, Float> {
             update(x, y)
+            return Pair(sx, sy)
+        }
+
+        fun apply(x: Float, y: Float, timestampMs: Double): Pair<Float, Float> {
+            update(x, y, timestampMs)
             return Pair(sx, sy)
         }
     }

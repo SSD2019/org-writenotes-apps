@@ -2,37 +2,50 @@ package com.orgwritenotes.sync
 
 import android.content.Context
 import android.os.Build
-import android.util.Base64
-import com.orgwritenotes.model.*
+import com.orgwritenotes.ink.AudioSketchRecorder
+import com.orgwritenotes.ink.HandwritingOcrEngine
+import com.orgwritenotes.ink.SvgLayers
+import com.orgwritenotes.model.ChecklistItem
+import com.orgwritenotes.model.ChecklistState
+import com.orgwritenotes.model.OrgBlock
+import com.orgwritenotes.model.OrgEmacsTheme
+import com.orgwritenotes.model.OrgGalleryItem
+import com.orgwritenotes.model.OrgNodeSnapshot
+import com.orgwritenotes.model.OrgNodeSummary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.zip.GZIPOutputStream
 
 enum class ConnectionState {
     DISCONNECTED,
@@ -43,12 +56,16 @@ enum class ConnectionState {
     ERROR
 }
 
+private val mutationIdSequence = AtomicLong(1L)
+
 private data class QueuedMutation(
+    val mutationId: Long = mutationIdSequence.getAndIncrement(),
     val method: String,
     val paramsJson: String,
     val nodeId: String = "",
     val fileName: String = "",
-    val key: String = ""
+    val key: String = "",
+    val baseEtag: String = ""
 )
 
 /** Builds a queue entry with its dedupe keys extracted once, so the large payload is never re-parsed. */
@@ -56,9 +73,10 @@ private fun queuedMutation(method: String, params: JSONObject, json: String = pa
     QueuedMutation(
         method = method,
         paramsJson = json,
-        nodeId = params.optString("nodeId", ""),
-        fileName = params.optString("fileName", ""),
-        key = params.optString("key", "")
+        nodeId = params.optString("nodeId", "").takeIf { it != "null" }.orEmpty(),
+        fileName = params.optString("fileName", "").takeIf { it != "null" }.orEmpty(),
+        key = params.optString("key", "").takeIf { it != "null" }.orEmpty(),
+        baseEtag = params.optString("baseEtag", "").takeIf { it != "null" }.orEmpty()
     )
 
 private data class PendingInkCommit(
@@ -69,38 +87,55 @@ private data class PendingInkCommit(
     val exportSvgzBase64Provider: (Boolean) -> String
 )
 
+private sealed class ReplayOutcome {
+    data class Acked(val result: JSONObject) : ReplayOutcome()
+    data class ServerError(val code: Int, val message: String) : ReplayOutcome()
+    data object TransportDropped : ReplayOutcome()
+}
+
 /**
  * Bidirectional JSON-RPC 2.0 WebSocket client for syncing Org-mode AST blocks
  * and Stylus Labs Write `.svgz` ink canvases with GNU Emacs (`org-writenotes.el`).
- *
- * Phase 3 Enhancements:
- * - **Offline Cache & Replay Queue**: Caches node summaries and the active `OrgNodeSnapshot`
- *   to local storage (`filesDir/org_cache/`) and queues any offline checklist/header/paragraph
- *   edits or `.svgz` commits, replaying them automatically upon reconnecting to Emacs.
- * - **Rich Org Mutations**: Supports cycling `TODO` states, priorities, tags, inline paragraph
- *   text updates (`node.updateParagraph`), and `:PROPERTIES:` drawer edits (`node.setProperty`).
  */
 class EmacsSyncClient(
     private val scope: CoroutineScope,
     context: Context? = null
 ) {
-    private val cacheDir: File? = context?.filesDir?.let { File(it, "org_writenotes_cache").apply { mkdirs() } }
-    /** D3: SQLite cache (snapshots, summaries, offline queue). Null only in context-less unit tests. */
-    private val store: OfflineStore? = context?.let { OfflineStore(it) }
+    private val appContext: Context? = context?.let { runCatching { it.applicationContext }.getOrDefault(it) }
+    private val cacheDir: File? = appContext?.filesDir?.let { File(it, "org_writenotes_cache").apply { mkdirs() } }
+    /** D3: Durable cache (snapshots, summaries, known etags, offline queue). Null only in context-less unit tests. */
+    private val store: OfflinePersistence? = appContext?.let { OfflineStore(it) }
+
     private val offlineMutationQueue = ConcurrentLinkedQueue<QueuedMutation>()
     private val queueLock = Any()
-    private val flushLock = Any()
+    private val replayMutex = Mutex()
     private val queueSeq = AtomicLong(0)
     private val queuePersistLock = Any()
     private var queueWrittenSeq = 0L
     private val cacheLoaded = CompletableDeferred<Unit>()
-    private val latestSnapshotToSave = AtomicReference<Pair<String, JSONObject>?>(null)
+
+    private val latestSnapshotToSave = AtomicReference<OrgNodeSnapshot?>(null)
     private val snapshotSaveRunning = AtomicBoolean(false)
+
     private val knownEtags = ConcurrentHashMap<String, String>()
+    private val etagPersistRunning = AtomicBoolean(false)
+    private val etagPersistDirty = AtomicBoolean(false)
+
     private val recoveryJobs = ConcurrentHashMap<String, Job>()
     private val recoveryCommitSeq = AtomicLong(0)
     private val inFlightRecoverySeq = ConcurrentHashMap<String, Long>()
+    private val inFlightInkCommits = ConcurrentHashMap<String, MutableSet<Long>>()
     private val recoveryFileLock = Any()
+
+    // Bounded in-memory LRU cache (max 32 entries) for gallery thumbnails & `ink.get` fetches
+    private val sketchSvgzCacheLock = Any()
+    private val sketchSvgzCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_SKETCH_LRU_ENTRIES
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val incomingMessageDispatcher = Dispatchers.Default.limitedParallelism(1)
 
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
@@ -109,10 +144,15 @@ class EmacsSyncClient(
 
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var sessionEstablished = false
+    @Volatile private var authFailed = false
+
     private val rpcIdGenerator = AtomicInteger(1)
     private val pendingCallbacks = ConcurrentHashMap<Int, (JSONObject) -> Unit>()
-    private val pendingErrorCallbacks = ConcurrentHashMap<Int, (String) -> Unit>()
+    private val pendingErrorCallbacks = ConcurrentHashMap<Int, (Int, String) -> Unit>()
     private val pendingMethods = ConcurrentHashMap<Int, String>()
+    private val pendingSentAtMs = ConcurrentHashMap<Int, Long>()
+    @Volatile private var rpcTimeoutReaperJob: Job? = null
+
     /** Bumped per connection attempt so callbacks from a cancelled socket cannot touch newer state. */
     private val connectGeneration = AtomicInteger(0)
     private val commitDebounceJobs = ConcurrentHashMap<String, Job>()
@@ -121,12 +161,17 @@ class EmacsSyncClient(
     companion object {
         const val INK_COMMIT_DEBOUNCE_MS = 1200L
         const val PROTOCOL_VERSION = 2
-        private const val RECOVERY_DEBOUNCE_MS = 1000L
         const val LARGE_SKETCH_BASE64_CHARS = 1_500_000
+        private const val MAX_SKETCH_LRU_ENTRIES = 32
+        private const val RPC_TIMEOUT_MS = 60_000L
+        private const val RPC_REAPER_POLL_MS = 5_000L
+        private const val RPC_ERR_DISCONNECTED = -1
+        private const val RPC_ERR_TIMEOUT = -2
+        private const val RPC_ERR_UNAUTHENTICATED = -32001
         private val RECONNECT_BACKOFF_MS = longArrayOf(1000, 2000, 5000, 10000)
     }
 
-    // --- Auto-reconnect with backoff (D5: paused while app is backgrounded) ---
+    // --- Auto-reconnect with backoff (D5: paused while app is backgrounded or after auth failure) ---
     @Volatile private var lastConnectArgs: Triple<String, Boolean, String?>? = null
     @Volatile private var reconnectJob: Job? = null
     @Volatile private var reconnectAttempt = 0
@@ -134,28 +179,36 @@ class EmacsSyncClient(
         set(value) {
             field = value
             if (value) reconnectJob?.cancel()
-            else if (!isConnectedOrConnecting()) scheduleReconnect(immediate = true)
+            else if (!authFailed && !isConnectedOrConnecting()) scheduleReconnect(immediate = true)
         }
 
     /** D5: set by the activity's network callback; only gates non-ADB (network) connections. */
     @Volatile var networkAvailable: Boolean = true
         set(value) {
             field = value
-            if (value && !reconnectPaused && !isConnectedOrConnecting()) scheduleReconnect(immediate = true)
-            else if (!value && lastConnectArgs?.second == false) reconnectJob?.cancel()
+            if (value && !reconnectPaused && !authFailed && !isConnectedOrConnecting()) {
+                scheduleReconnect(immediate = true)
+            } else if (!value && lastConnectArgs?.second == false) {
+                reconnectJob?.cancel()
+            }
         }
 
     private fun scheduleReconnect(immediate: Boolean = false) {
         val args = lastConnectArgs ?: return
-        if (reconnectPaused || isConnectedOrConnecting()) return
+        if (reconnectPaused || authFailed || isConnectedOrConnecting()) return
         if (!args.second && !networkAvailable) return
         reconnectJob?.cancel()
-        val wait = if (immediate) 0L
-            else RECONNECT_BACKOFF_MS[reconnectAttempt.coerceAtMost(RECONNECT_BACKOFF_MS.lastIndex)]
+        val wait = if (immediate) {
+            0L
+        } else {
+            RECONNECT_BACKOFF_MS[reconnectAttempt.coerceAtMost(RECONNECT_BACKOFF_MS.lastIndex)]
+        }
         reconnectAttempt++
         reconnectJob = scope.launch {
             delay(wait)
-            if (!reconnectPaused && !isConnectedOrConnecting()) connect(args.first, args.second, args.third)
+            if (!reconnectPaused && !authFailed && !isConnectedOrConnecting()) {
+                connect(args.first, args.second, args.third)
+            }
         }
     }
 
@@ -199,15 +252,17 @@ class EmacsSyncClient(
     fun shutdown() {
         reconnectPaused = true
         reconnectJob?.cancel()
+        rpcTimeoutReaperJob?.cancel()
         sessionEstablished = false
         // Release the retained native sessions of commits that will never run.
         for (fileName in pendingInkCommits.keys.toList()) {
             pendingInkCommits.remove(fileName)?.let { runCatching { it.exportSvgzBase64Provider(false) } }
         }
+        inFlightInkCommits.clear()
         connectGeneration.incrementAndGet()
         webSocket?.cancel()
         webSocket = null
-        failPendingRpcs("Disconnected: client shutdown")
+        failPendingRpcs(RPC_ERR_DISCONNECTED, "Disconnected: client shutdown")
         runCatching { store?.close() }
         runCatching { httpClient.connectionPool.evictAll() }
         runCatching { httpClient.dispatcher.executorService.shutdown() }
@@ -216,7 +271,7 @@ class EmacsSyncClient(
     fun onAppResumed() {
         val wasPaused = reconnectPaused
         reconnectPaused = false
-        if (!wasPaused && !isConnectedOrConnecting() && lastConnectArgs != null) {
+        if (!wasPaused && !authFailed && !isConnectedOrConnecting() && lastConnectArgs != null) {
             scheduleReconnect(immediate = true)
         }
     }
@@ -254,30 +309,7 @@ class EmacsSyncClient(
         if (isExplicitThemeChange) {
             userDarkThemeOverride = null
         }
-        val remoteDark = themeObj.optBoolean("isDark", true)
-        val effectiveDark = userDarkThemeOverride ?: remoteDark
-        val rawBg = themeObj.optString("bgColor", if (effectiveDark) "#1E293B" else "#FFFDF8")
-        val rawFg = themeObj.optString("fgColor", if (effectiveDark) "#F8FAFC" else "#1E293B")
-        val bg = if (effectiveDark) {
-            val parsed = OrgEmacsTheme.parseColorOrNull(rawBg)
-            if (parsed != null && OrgEmacsTheme.isColorDark(parsed)) rawBg else "#181825"
-        } else {
-            val parsed = OrgEmacsTheme.parseColorOrNull(rawBg)
-            if (parsed != null && !OrgEmacsTheme.isColorDark(parsed)) rawBg else "#FFFDF8"
-        }
-        val fg = if (effectiveDark) {
-            val parsed = OrgEmacsTheme.parseColorOrNull(rawFg)
-            if (parsed != null && !OrgEmacsTheme.isColorDark(parsed)) rawFg else "#CDD6F4"
-        } else {
-            val parsed = OrgEmacsTheme.parseColorOrNull(rawFg)
-            if (parsed != null && OrgEmacsTheme.isColorDark(parsed)) rawFg else "#1E293B"
-        }
-        _emacsTheme.value = OrgEmacsTheme(
-            isDark = effectiveDark,
-            bgColor = bg,
-            fgColor = fg,
-            accentColor = themeObj.optString("accentColor", "#38BDF8")
-        )
+        _emacsTheme.value = OrgWireCodec.resolveEmacsTheme(themeObj, userDarkThemeOverride)
     }
 
     private val _activeSnapshot = MutableStateFlow<OrgNodeSnapshot?>(null)
@@ -297,6 +329,8 @@ class EmacsSyncClient(
      * One-tap zero-config connection over `adb reverse tcp:9876 tcp:9876`.
      */
     fun connectAdbUsb(port: Int = 9876) {
+        authFailed = false
+        reconnectAttempt = 0
         connect(url = "ws://127.0.0.1:$port", isAdb = true)
     }
 
@@ -304,12 +338,14 @@ class EmacsSyncClient(
      * Connect over LAN / Tailscale / QR code URL (`{"v":1,"url":"ws://...","token":"..."}` or raw `ws://`).
      */
     fun connectNetwork(wsUrlOrQrPayload: String, token: String? = null) {
+        authFailed = false
+        reconnectAttempt = 0
         val trimmed = wsUrlOrQrPayload.trim()
         if (trimmed.startsWith("{")) {
             runCatching {
                 val qr = JSONObject(trimmed)
                 val extractedUrl = qr.getString("url")
-                val extractedToken = qr.optString("token").takeIf { it.isNotEmpty() }
+                val extractedToken = qr.optString("token").takeIf { it.isNotEmpty() && it != "null" }
                 connect(url = extractedUrl, isAdb = false, token = extractedToken ?: token)
                 return
             }
@@ -317,19 +353,83 @@ class EmacsSyncClient(
         connect(url = trimmed, isAdb = false, token = token)
     }
 
-    private fun failPendingRpcs(reason: String) {
+    /** Connect directly from a scanned QR pairing JSON payload. */
+    fun connectWithQrPayload(qrPayload: String) {
+        connectNetwork(wsUrlOrQrPayload = qrPayload, token = null)
+    }
+
+    /** Clears any prior auth-halt or backoff and triggers an immediate connection attempt. */
+    fun reconnectNow() {
+        authFailed = false
+        reconnectAttempt = 0
+        val args = lastConnectArgs
+        if (args != null) {
+            connect(args.first, args.second, args.third)
+        } else {
+            connectAdbUsb()
+        }
+    }
+
+    private fun failPendingRpcs(code: Int, reason: String) {
         pendingCallbacks.clear()
         pendingMethods.clear()
+        pendingSentAtMs.clear()
+        inFlightInkCommits.clear()
         val errorCbs = pendingErrorCallbacks.keys.toList().mapNotNull { pendingErrorCallbacks.remove(it) }
         for (cb in errorCbs) {
-            runCatching { cb(reason) }
+            runCatching { cb(code, reason) }
+        }
+    }
+
+    private fun ensureRpcTimeoutReaperRunning() {
+        if (rpcTimeoutReaperJob?.isActive == true) return
+        rpcTimeoutReaperJob = scope.launch(Dispatchers.Default) {
+            while (pendingSentAtMs.isNotEmpty()) {
+                delay(RPC_REAPER_POLL_MS)
+                val now = System.currentTimeMillis()
+                for ((id, sentAt) in pendingSentAtMs.entries.toList()) {
+                    if (now - sentAt >= RPC_TIMEOUT_MS) {
+                        if (pendingSentAtMs.remove(id, sentAt)) {
+                            val method = pendingMethods.remove(id) ?: "rpc"
+                            pendingCallbacks.remove(id)
+                            AppLogger.w("SyncClient", "RPC #$id ($method) timed out after ${RPC_TIMEOUT_MS}ms")
+                            pendingErrorCallbacks.remove(id)?.let { cb ->
+                                runCatching { cb(RPC_ERR_TIMEOUT, "RPC '$method' timed out after 60s") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchOnMainOrScope(block: () -> Unit) {
+        scope.launch {
+            val mainDispatcher = try {
+                Dispatchers.Main.immediate
+            } catch (_: Throwable) {
+                try {
+                    Dispatchers.Main
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (mainDispatcher != null) {
+                try {
+                    withContext(mainDispatcher) { block() }
+                    return@launch
+                } catch (_: IllegalStateException) {
+                    // Main dispatcher unavailable in headless JVM unit tests; invoke on scope.
+                }
+            }
+            block()
         }
     }
 
     private fun connect(url: String, isAdb: Boolean, token: String? = null) {
         val request = try {
             Request.Builder().url(url).build()
-        } catch (e: IllegalArgumentException) {
+        } catch (_: IllegalArgumentException) {
             _lastErrorMessage.value = "Invalid server URL: $url"
             _connectionState.value = ConnectionState.ERROR
             return
@@ -340,120 +440,159 @@ class EmacsSyncClient(
         sessionEstablished = false
         webSocket?.cancel()
         webSocket = null
+        failPendingRpcs(RPC_ERR_DISCONNECTED, "Disconnected: reconnecting")
         _connectionState.value = ConnectionState.CONNECTING
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                if (gen != connectGeneration.get()) return
-                val current = webSocket
-                if (current != null && current !== ws) return
-                webSocket = ws
-                AppLogger.i("SyncClient", "Connected to Emacs (isAdb=$isAdb)")
-                _lastErrorMessage.value = null
-                _connectionState.value =
-                    if (isAdb) ConnectionState.CONNECTED_ADB else ConnectionState.CONNECTED_NETWORK
+                scope.launch(incomingMessageDispatcher) {
+                    if (gen != connectGeneration.get()) return@launch
+                    val current = webSocket
+                    if (current != null && current !== ws) return@launch
+                    webSocket = ws
+                    sessionEstablished = false
+                    // Keep state as CONNECTING until `session.hello` succeeds!
+                    _connectionState.value = ConnectionState.CONNECTING
+                    AppLogger.i("SyncClient", "Socket opened to Emacs (isAdb=$isAdb), sending session.hello")
 
-                val params = JSONObject().apply {
-                    put("clientName", Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android tablet")
-                    put("version", "0.2.0")
-                    put("protocolVersion", PROTOCOL_VERSION)
-                    if (token != null) put("token", token)
-                }
-                sendRpc("session.hello", params, queueIfOffline = false) { result ->
-                    if (gen != connectGeneration.get()) return@sendRpc
-                    reconnectAttempt = 0
-                    sessionEstablished = true
-                    // Replay queued offline mutations only once the session is established.
-                    flushOfflineMutationQueue()
-                    _serverCapabilities.value =
-                        result.optJSONArray("capabilities")?.toStringList()?.toSet().orEmpty()
-                    val activeId = result.optString("activeNodeId", "")
-                    val themeObj = result.optJSONObject("theme")
-                    if (themeObj != null) {
-                        applyRemoteEmacsTheme(themeObj, isExplicitThemeChange = false)
+                    val params = JSONObject().apply {
+                        put("clientName", Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android tablet")
+                        put("version", "0.2.0")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        if (token != null) put("token", token)
                     }
-                    refreshNodeList()
-                    fetchBufferOutline()
-                    if (activeId.isNotEmpty() && activeId != "null") {
-                        fetchNode(activeId)
+                    val sent = sendRpc(
+                        method = "session.hello",
+                        params = params,
+                        queueIfOffline = false,
+                        allowDuringHandshake = true,
+                        onRpcError = { code, errMsg ->
+                            if (gen != connectGeneration.get()) return@sendRpc
+                            sessionEstablished = false
+                            if (code == RPC_ERR_DISCONNECTED) {
+                                return@sendRpc
+                            }
+                            // Auth / handshake rejected by Emacs (e.g. -32001 bad/missing token):
+                            // halt rapid auto-reconnect until the user provides new credentials.
+                            authFailed = true
+                            reconnectJob?.cancel()
+                            connectGeneration.incrementAndGet()
+                            if (webSocket === ws) webSocket = null
+                            _lastErrorMessage.value = "Authentication failed: $errMsg"
+                            _connectionState.value = ConnectionState.ERROR
+                            failPendingRpcs(code, "Authentication failed: $errMsg")
+                            runCatching { ws.close(1008, "Authentication failed") }
+                        }
+                    ) { result ->
+                        if (gen != connectGeneration.get()) return@sendRpc
+                        authFailed = false
+                        reconnectAttempt = 0
+                        sessionEstablished = true
+                        _lastErrorMessage.value = null
+                        _serverCapabilities.value =
+                            result.optJSONArray("capabilities")
+                                ?.let { OrgWireCodec.jsonArrayToStringList(it).toSet() }
+                                .orEmpty()
+                        val themeObj = result.optJSONObject("theme")
+                        if (themeObj != null) {
+                            applyRemoteEmacsTheme(themeObj, isExplicitThemeChange = false)
+                        }
+                        _connectionState.value =
+                            if (isAdb) ConnectionState.CONNECTED_ADB else ConnectionState.CONNECTED_NETWORK
+
+                        val activeId = result.optString("activeNodeId", "")
+                        scope.launch postHello@{
+                            cacheLoaded.await()
+                            if (gen != connectGeneration.get() || !isConnected()) return@postHello
+                            flushOfflineMutationQueueSuspend()
+                            if (gen != connectGeneration.get() || !isConnected()) return@postHello
+                            refreshNodeList()
+                            fetchBufferOutline()
+                            val nodeToFetch = activeId.takeIf { it.isNotEmpty() && it != "null" }
+                                ?: _activeSnapshot.value?.nodeId?.takeIf { it.isNotEmpty() }
+                            if (nodeToFetch != null) {
+                                fetchNode(nodeToFetch)
+                            }
+                        }
+                    }
+                    if (!sent && gen == connectGeneration.get()) {
+                        if (webSocket === ws) webSocket = null
+                        _connectionState.value = if (_activeSnapshot.value != null) {
+                            ConnectionState.OFFLINE_CACHED
+                        } else {
+                            ConnectionState.DISCONNECTED
+                        }
+                        scheduleReconnect()
                     }
                 }
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
                 if (gen != connectGeneration.get()) return
-                val current = webSocket
-                if (current != null && current !== ws) return
-                runCatching { handleIncomingMessage(text) }
-                    .onFailure { AppLogger.e("SyncClient", "Failed to handle message", it) }
+                scope.launch(incomingMessageDispatcher) {
+                    if (gen != connectGeneration.get()) return@launch
+                    val current = webSocket
+                    if (current != null && current !== ws) return@launch
+                    runCatching { handleIncomingMessage(text) }
+                        .onFailure { AppLogger.e("SyncClient", "Failed to handle message", it) }
+                }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (gen != connectGeneration.get()) return
-                val current = webSocket
-                if (current != null && current !== ws) return
-                sessionEstablished = false
-                if (webSocket === ws) webSocket = null
-                val errorDetail = when {
-                    t is java.net.ConnectException -> "Connection refused. Is Emacs running (M-x org-writenotes-start-server)?"
-                    t is java.net.SocketTimeoutException -> "Connection timed out. Check network or Tailscale status."
-                    response?.code == 401 || response?.code == 403 -> "Authentication rejected. Check session token."
-                    else -> t.localizedMessage ?: "Failed to connect to Emacs."
+                val httpCode = response?.code
+                scope.launch(incomingMessageDispatcher) {
+                    if (gen != connectGeneration.get()) return@launch
+                    val current = webSocket
+                    if (current != null && current !== ws) return@launch
+                    sessionEstablished = false
+                    if (webSocket === ws) webSocket = null
+                    val httpAuthRejected = httpCode == 401 || httpCode == 403
+                    if (httpAuthRejected) {
+                        authFailed = true
+                    }
+                    val errorDetail = when {
+                        httpAuthRejected -> "Authentication failed: HTTP $httpCode. Check session token."
+                        t is java.net.ConnectException -> "Connection refused. Is Emacs running (M-x org-writenotes-start-server)?"
+                        t is java.net.SocketTimeoutException -> "Connection timed out. Check network or Tailscale status."
+                        else -> t.localizedMessage ?: "Failed to connect to Emacs."
+                    }
+                    failPendingRpcs(RPC_ERR_DISCONNECTED, "Disconnected: $errorDetail")
+                    AppLogger.e("SyncClient", "Connection failure: $errorDetail", t)
+                    _lastErrorMessage.value = errorDetail
+                    _connectionState.value = if (!authFailed && _activeSnapshot.value != null) {
+                        ConnectionState.OFFLINE_CACHED
+                    } else {
+                        ConnectionState.ERROR
+                    }
+                    if (!authFailed) {
+                        scheduleReconnect()
+                    }
                 }
-                failPendingRpcs("Disconnected: $errorDetail")
-                AppLogger.e("SyncClient", "Connection failure: $errorDetail", t)
-                _lastErrorMessage.value = errorDetail
-                _connectionState.value = if (_activeSnapshot.value != null) {
-                    ConnectionState.OFFLINE_CACHED
-                } else {
-                    ConnectionState.ERROR
-                }
-                scheduleReconnect()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (gen != connectGeneration.get()) return
-                val current = webSocket
-                if (current != null && current !== ws) return
-                sessionEstablished = false
-                if (webSocket === ws) webSocket = null
-                failPendingRpcs("Disconnected: ${reason.ifEmpty { "connection closed ($code)" }}")
-                _connectionState.value = if (_activeSnapshot.value != null) {
-                    ConnectionState.OFFLINE_CACHED
-                } else {
-                    ConnectionState.DISCONNECTED
+                scope.launch(incomingMessageDispatcher) {
+                    if (gen != connectGeneration.get()) return@launch
+                    val current = webSocket
+                    if (current != null && current !== ws) return@launch
+                    sessionEstablished = false
+                    if (webSocket === ws) webSocket = null
+                    failPendingRpcs(RPC_ERR_DISCONNECTED, "Disconnected: ${reason.ifEmpty { "connection closed ($code)" }}")
+                    if (authFailed) {
+                        _connectionState.value = ConnectionState.ERROR
+                        return@launch
+                    }
+                    _connectionState.value = if (_activeSnapshot.value != null) {
+                        ConnectionState.OFFLINE_CACHED
+                    } else {
+                        ConnectionState.DISCONNECTED
+                    }
+                    scheduleReconnect()
                 }
-                scheduleReconnect()
             }
         })
-    }
-
-    private fun parseSummaryList(arr: JSONArray?): List<OrgNodeSummary> {
-        if (arr == null) return emptyList()
-        val list = mutableListOf<OrgNodeSummary>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.getJSONObject(i)
-            val nid = obj.optString("nodeId", "")
-            if (nid.isNotEmpty()) {
-                list.add(
-                    OrgNodeSummary(
-                        nodeId = nid,
-                        filePath = obj.optString("filePath", ""),
-                        level = obj.optInt("level", 1),
-                        todoKeyword = obj.optString("todoKeyword").takeIf { it.isNotEmpty() && it != "null" },
-                        priority = obj.optString("priority").takeIf { it.isNotEmpty() && it != "null" },
-                        title = obj.optString("title", "Untitled"),
-                        tags = obj.optJSONArray("tags")?.toStringList() ?: emptyList(),
-                        scheduled = obj.optString("scheduled").takeIf { it.isNotEmpty() && it != "null" },
-                        deadline = obj.optString("deadline").takeIf { it.isNotEmpty() && it != "null" },
-                        sketchCount = obj.optInt("sketchCount", 0),
-                        agendaLabel = obj.optString("agendaLabel").takeIf { it.isNotEmpty() && it != "null" }
-                    )
-                )
-            }
-        }
-        // LazyColumn keys rows by nodeId; a duplicate key would crash the sidebar.
-        return list.distinctBy { it.nodeId }
     }
 
     fun refreshNodeList(query: String = "") {
@@ -462,7 +601,7 @@ class EmacsSyncClient(
             put("query", query)
         }
         sendRpc("node.list", params, queueIfOffline = false) { result ->
-            val remoteList = parseSummaryList(result.optJSONArray("nodes"))
+            val remoteList = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
             if (remoteList.isNotEmpty()) {
                 val merged = (remoteList + _nodeSummaries.value)
                     .distinctBy { it.nodeId }
@@ -478,7 +617,7 @@ class EmacsSyncClient(
             put("filter", "buffer_outline")
         }
         sendRpc("node.list", params, queueIfOffline = false) { result ->
-            _bufferOutline.value = parseSummaryList(result.optJSONArray("nodes"))
+            _bufferOutline.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
         }
     }
 
@@ -488,19 +627,20 @@ class EmacsSyncClient(
             put("query", query)
         }
         sendRpc("node.list", params, queueIfOffline = false) { result ->
-            _agendaNodes.value = parseSummaryList(result.optJSONArray("nodes"))
+            _agendaNodes.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
         }
     }
 
     private val searchSeq = AtomicInteger(0)
-
     private val paletteSearchSeq = AtomicInteger(0)
 
     fun searchNodesForPalette(query: String) {
         val params = JSONObject().put("filter", "search").put("query", query)
         val seq = paletteSearchSeq.incrementAndGet()
         sendRpc("node.list", params, queueIfOffline = false) { result ->
-            if (seq == paletteSearchSeq.get()) _paletteSearchNodes.value = parseSummaryList(result.optJSONArray("nodes"))
+            if (seq == paletteSearchSeq.get()) {
+                _paletteSearchNodes.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
+            }
         }
     }
 
@@ -509,38 +649,134 @@ class EmacsSyncClient(
             put("filter", "search")
             put("query", query)
         }
-        // Responses can arrive out of order while typing; only the latest query's results win.
         val seq = searchSeq.incrementAndGet()
         sendRpc("node.list", params, queueIfOffline = false) { result ->
             if (seq == searchSeq.get()) {
-                _searchNodes.value = parseSummaryList(result.optJSONArray("nodes"))
+                _searchNodes.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
             }
         }
     }
 
     fun fetchGallery() {
-        sendRpc("sketch.listGallery", JSONObject(), queueIfOffline = false) { result ->
-            val arr = result.optJSONArray("sketches") ?: return@sendRpc
-            val items = mutableListOf<OrgGalleryItem>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val fname = obj.optString("fileName", "")
-                if (fname.isNotEmpty()) {
-                    items.add(
-                        OrgGalleryItem(
-                            fileName = fname,
-                            nodeId = obj.optString("nodeId").takeIf { it.isNotEmpty() && it != "null" },
-                            nodeTitle = obj.optString("nodeTitle", "Unlinked Sketch"),
-                            modifiedTime = obj.optString("modifiedTime", ""),
-                            width = obj.optInt("width", 1200),
-                            height = obj.optInt("height", 600),
-                            svgzBase64 = obj.optString("svgzBase64").takeIf { it.isNotEmpty() && it != "null" },
-                            ocrText = obj.optString("ocrText", "")
-                        )
-                    )
+        fetchSketchGallery()
+    }
+
+    fun fetchSketchGallery() {
+        val params = JSONObject().apply {
+            if ("ink.get" in _serverCapabilities.value) {
+                put("omitBytes", true)
+            }
+        }
+        sendRpc("sketch.listGallery", params, queueIfOffline = false) { result ->
+            val items = OrgWireCodec.parseGalleryList(result.optJSONArray("sketches"))
+            synchronized(sketchSvgzCacheLock) {
+                for (item in items) {
+                    val b64 = item.svgzBase64
+                    if (!b64.isNullOrEmpty()) {
+                        sketchSvgzCache[item.fileName] = b64
+                    }
                 }
             }
             _galleryItems.value = items
+        }
+    }
+
+    /**
+     * Fetches `.svgz` base64 bytes for [fileName], serving from the bounded 32-entry in-memory LRU
+     * cache when available and falling back to `"ink.get"` RPC.
+     */
+    fun fetchSketchSvgz(nodeId: String?, fileName: String, onResult: (String?) -> Unit) {
+        if (fileName.isBlank()) {
+            onResult(null)
+            return
+        }
+        val cached = synchronized(sketchSvgzCacheLock) { sketchSvgzCache[fileName] }
+        if (cached != null) {
+            onResult(cached)
+            return
+        }
+        val params = JSONObject().apply {
+            if (!nodeId.isNullOrEmpty()) put("nodeId", nodeId)
+            put("fileName", fileName)
+        }
+        val sent = sendRpc(
+            method = "ink.get",
+            params = params,
+            queueIfOffline = false,
+            onError = {
+                val localFallback = findLocalBlockSvgz(fileName)
+                launchOnMainOrScope { onResult(localFallback) }
+            }
+        ) { result ->
+            val b64 = result.optString("svgzBase64", "").takeIf { it.isNotEmpty() && it != "null" }
+            if (b64 != null) {
+                synchronized(sketchSvgzCacheLock) {
+                    sketchSvgzCache[fileName] = b64
+                }
+            }
+            launchOnMainOrScope { onResult(b64 ?: findLocalBlockSvgz(fileName)) }
+        }
+        if (!sent) {
+            onResult(findLocalBlockSvgz(fileName))
+        }
+    }
+
+    private fun findLocalBlockSvgz(fileName: String): String? =
+        _activeSnapshot.value?.blocks
+            ?.filterIsInstance<OrgBlock.InkCanvasBlock>()
+            ?.firstOrNull { it.fileName == fileName }
+            ?.svgzBase64
+            ?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Recognizes handwriting in [svgXmlOrBase64] via server `"ink.recognizeSvg"` when connected,
+     * falling back on `Dispatchers.Default` to `HandwritingOcrEngine` when offline, unsupported, or blank.
+     */
+    fun recognizeSvgOcr(
+        svgXmlOrBase64: String,
+        isBase64: Boolean = false,
+        onResult: (String) -> Unit
+    ) {
+        if (svgXmlOrBase64.isBlank()) {
+            launchOnMainOrScope { onResult("") }
+            return
+        }
+        val runFallback = {
+            scope.launch(Dispatchers.Default) {
+                val fallbackText = if (isBase64) {
+                    HandwritingOcrEngine.extractTextFromSvgzBase64(svgXmlOrBase64)
+                } else {
+                    HandwritingOcrEngine.recognizeSvgFragment(svgXmlOrBase64)
+                }
+                launchOnMainOrScope { onResult(fallbackText) }
+            }
+        }
+        if (!isConnected()) {
+            runFallback()
+            return
+        }
+        val params = JSONObject().apply {
+            if (isBase64) {
+                put("svgzBase64", svgXmlOrBase64)
+            } else {
+                put("svgXml", svgXmlOrBase64)
+            }
+        }
+        val sent = sendRpc(
+            method = "ink.recognizeSvg",
+            params = params,
+            queueIfOffline = false,
+            onError = { runFallback() }
+        ) { result ->
+            val serverText = result.optString("text", "").takeIf { it != "null" }?.trim().orEmpty()
+            if (serverText.isNotEmpty()) {
+                launchOnMainOrScope { onResult(serverText) }
+            } else {
+                runFallback()
+            }
+        }
+        if (!sent) {
+            runFallback()
         }
     }
 
@@ -567,7 +803,7 @@ class EmacsSyncClient(
     fun clearHistory() {
         val currentActive = _activeSnapshot.value
         val kept = if (currentActive != null) {
-            listOf(summaryFromSnapshot(currentActive))
+            listOf(OrgWireCodec.summaryFromSnapshot(currentActive))
         } else {
             emptyList()
         }
@@ -579,6 +815,7 @@ class EmacsSyncClient(
         flushPendingInkCommits()
         if (!isConnected()) {
             scope.launch(Dispatchers.IO) {
+                cacheLoaded.await()
                 loadCachedSnapshotForNode(nodeId)?.let {
                     _activeSnapshot.value = it
                 }
@@ -619,6 +856,19 @@ class EmacsSyncClient(
         scheduled: String? = null,
         deadline: String? = null
     ) {
+        mutateActiveSnapshotOptimistically(nodeId, updateSummaries = true) { cur ->
+            val hdr = cur.header
+            cur.copy(
+                header = hdr.copy(
+                    todoKeyword = if (todoKeyword != null) todoKeyword.ifEmpty { null } else hdr.todoKeyword,
+                    priority = if (priority != null) priority.ifEmpty { null } else hdr.priority,
+                    title = title ?: hdr.title,
+                    tags = tags ?: hdr.tags,
+                    scheduled = if (scheduled != null) scheduled.ifEmpty { null } else hdr.scheduled,
+                    deadline = if (deadline != null) deadline.ifEmpty { null } else hdr.deadline
+                )
+            )
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             if (todoKeyword != null) put("todoKeyword", todoKeyword)
@@ -638,20 +888,16 @@ class EmacsSyncClient(
     }
 
     fun setCheckboxState(nodeId: String, line: Int, state: ChecklistState) {
-        _activeSnapshot.update { cur ->
-            if (cur != null && cur.nodeId == nodeId) {
-                cur.copy(blocks = cur.blocks.map { blk ->
-                    if (blk is OrgBlock.ChecklistBlock) {
-                        blk.copy(items = blk.items.map { item ->
-                            if (item.line == line) item.copy(state = state) else item
-                        })
-                    } else {
-                        blk
-                    }
-                })
-            } else {
-                cur
-            }
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            cur.copy(blocks = cur.blocks.map { blk ->
+                if (blk is OrgBlock.ChecklistBlock) {
+                    blk.copy(items = blk.items.map { item ->
+                        if (item.line == line) item.copy(state = state) else item
+                    })
+                } else {
+                    blk
+                }
+            })
         }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
@@ -670,6 +916,26 @@ class EmacsSyncClient(
         state: ChecklistState? = null,
         action: String? = null
     ) {
+        if (action == null && (text != null || state != null)) {
+            mutateActiveSnapshotOptimistically(nodeId) { cur ->
+                cur.copy(blocks = cur.blocks.map { blk ->
+                    if (blk is OrgBlock.ChecklistBlock) {
+                        blk.copy(items = blk.items.map { item ->
+                            if (item.line == line) {
+                                item.copy(
+                                    text = text ?: item.text,
+                                    state = state ?: item.state
+                                )
+                            } else {
+                                item
+                            }
+                        })
+                    } else {
+                        blk
+                    }
+                })
+            }
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("line", line)
@@ -683,6 +949,19 @@ class EmacsSyncClient(
     }
 
     fun deleteChecklistItem(nodeId: String, line: Int) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            cur.copy(
+                blocks = cur.blocks.mapNotNull { blk ->
+                    if (blk is OrgBlock.ChecklistBlock) {
+                        val remaining = blk.items.filterNot { it.line == line }
+                            .mapIndexed { idx, it -> it.copy(index = idx) }
+                        if (remaining.isEmpty()) null else blk.copy(items = remaining)
+                    } else {
+                        blk
+                    }
+                }
+            )
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("line", line)
@@ -703,6 +982,21 @@ class EmacsSyncClient(
     }
 
     fun updateTableCell(nodeId: String, startLine: Int, row: Int, col: Int, value: String) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            cur.copy(blocks = cur.blocks.map { blk ->
+                if (blk is OrgBlock.TableBlock && blk.startLine == startLine) {
+                    blk.copy(rows = blk.rows.mapIndexed { rIdx, r ->
+                        if (rIdx == row) {
+                            r.mapIndexed { cIdx, c -> if (cIdx == col) value else c }
+                        } else {
+                            r
+                        }
+                    })
+                } else {
+                    blk
+                }
+            })
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("startLine", startLine)
@@ -759,7 +1053,113 @@ class EmacsSyncClient(
         sendRpc("ink.laser", params, queueIfOffline = false)
     }
 
+    private fun insertBlockAfterLine(blocks: List<OrgBlock>, afterLine: Int?, newBlock: OrgBlock): List<OrgBlock> {
+        if (blocks.isEmpty()) return listOf(newBlock)
+        if (afterLine == null) return blocks + newBlock
+        if (afterLine < blocks.first().startLine) return listOf(newBlock) + blocks
+        val matchIdx = blocks.indexOfLast { afterLine in it.startLine..it.endLine }
+            .takeIf { it >= 0 }
+            ?: blocks.indexOfLast { it.endLine <= afterLine }
+        if (matchIdx < 0) return blocks + newBlock
+        val out = ArrayList<OrgBlock>(blocks.size + 1)
+        out.addAll(blocks.subList(0, matchIdx + 1))
+        out.add(newBlock)
+        out.addAll(blocks.subList(matchIdx + 1, blocks.size))
+        return out
+    }
+
+    fun insertParagraphBlock(
+        nodeId: String,
+        afterLine: Int? = null,
+        text: String = "New paragraph"
+    ) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            val startLn = (afterLine ?: cur.blocks.lastOrNull()?.endLine ?: 1) + 1
+            val endLn = startLn + (text.lines().size - 1).coerceAtLeast(0)
+            val newBlock = OrgBlock.ParagraphBlock(
+                blockId = "para-local-${System.nanoTime()}",
+                startLine = startLn,
+                endLine = endLn,
+                text = text
+            )
+            cur.copy(blocks = insertBlockAfterLine(cur.blocks, afterLine, newBlock))
+        }
+        val params = JSONObject().apply {
+            put("nodeId", nodeId)
+            if (afterLine != null) put("afterLine", afterLine)
+            put("text", text)
+        }
+        sendRpc("node.insertParagraph", params, queueIfOffline = true) { result ->
+            updateActiveSnapshot(result)
+        }
+    }
+
+    fun insertChecklistBlock(
+        nodeId: String,
+        afterLine: Int? = null,
+        firstItemText: String = "New item"
+    ) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            val startLn = (afterLine ?: cur.blocks.lastOrNull()?.endLine ?: 1) + 1
+            val newBlock = OrgBlock.ChecklistBlock(
+                blockId = "chk-local-${System.nanoTime()}",
+                startLine = startLn,
+                endLine = startLn,
+                items = listOf(
+                    ChecklistItem(
+                        index = 0,
+                        line = startLn,
+                        state = ChecklistState.UNCHECKED,
+                        text = firstItemText
+                    )
+                )
+            )
+            cur.copy(blocks = insertBlockAfterLine(cur.blocks, afterLine, newBlock))
+        }
+        val params = JSONObject().apply {
+            put("nodeId", nodeId)
+            if (afterLine != null) put("afterLine", afterLine)
+            put("text", firstItemText)
+        }
+        sendRpc("node.insertChecklist", params, queueIfOffline = true) { result ->
+            updateActiveSnapshot(result)
+        }
+    }
+
     fun addChecklistItem(nodeId: String, text: String, afterLine: Int? = null) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            val targetIdx = if (afterLine != null) {
+                cur.blocks.indexOfFirst { blk ->
+                    blk is OrgBlock.ChecklistBlock && afterLine in blk.startLine..blk.endLine
+                }
+            } else {
+                cur.blocks.indexOfLast { it is OrgBlock.ChecklistBlock }
+            }
+            if (targetIdx >= 0) {
+                val target = cur.blocks[targetIdx] as OrgBlock.ChecklistBlock
+                val newLine = (afterLine ?: target.items.lastOrNull()?.line ?: target.endLine) + 1
+                val newItem = ChecklistItem(
+                    index = target.items.size,
+                    line = newLine,
+                    state = ChecklistState.UNCHECKED,
+                    text = text
+                )
+                val updatedBlk = target.copy(
+                    endLine = maxOf(target.endLine, newLine),
+                    items = target.items + newItem
+                )
+                cur.copy(blocks = cur.blocks.mapIndexed { i, b -> if (i == targetIdx) updatedBlk else b })
+            } else {
+                val startLn = (afterLine ?: cur.blocks.lastOrNull()?.endLine ?: 1) + 1
+                val newBlk = OrgBlock.ChecklistBlock(
+                    blockId = "chk-local-${System.nanoTime()}",
+                    startLine = startLn,
+                    endLine = startLn,
+                    items = listOf(ChecklistItem(0, startLn, ChecklistState.UNCHECKED, text))
+                )
+                cur.copy(blocks = insertBlockAfterLine(cur.blocks, afterLine, newBlk))
+            }
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("text", text)
@@ -777,6 +1177,18 @@ class EmacsSyncClient(
         oldText: String,
         newText: String
     ) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            cur.copy(blocks = cur.blocks.map { blk ->
+                if (blk is OrgBlock.ParagraphBlock && (blk.startLine == startLine || blk.text == oldText)) {
+                    blk.copy(
+                        endLine = blk.startLine + (newText.lines().size - 1).coerceAtLeast(0),
+                        text = newText
+                    )
+                } else {
+                    blk
+                }
+            })
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("startLine", startLine)
@@ -790,6 +1202,15 @@ class EmacsSyncClient(
     }
 
     fun setProperty(nodeId: String, key: String, value: String) {
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            val updatedProps = LinkedHashMap(cur.header.properties)
+            if (value.isEmpty()) {
+                updatedProps.remove(key)
+            } else {
+                updatedProps[key] = value
+            }
+            cur.copy(header = cur.header.copy(properties = updatedProps))
+        }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("key", key)
@@ -819,13 +1240,7 @@ class EmacsSyncClient(
 </g>
 </svg>
 </svg>"""
-        return try {
-            val bos = ByteArrayOutputStream()
-            GZIPOutputStream(bos).use { it.write(xml.toByteArray(Charsets.UTF_8)) }
-            Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
-        } catch (_: Exception) {
-            ""
-        }
+        return runCatching { SvgLayers.gzipToBase64(xml) }.getOrDefault("")
     }
 
     fun insertInkBlock(
@@ -836,7 +1251,6 @@ class EmacsSyncClient(
     ) {
         var offlineFileName: String? = null
         if (!isConnected()) {
-            // Tier 1.3 Offline Sketch Creation: generate local .svgz and optimistic InkCanvasBlock
             val current = _activeSnapshot.value
             if (current != null && current.nodeId == nodeId) {
                 val slug = current.header.title.lowercase(Locale.US)
@@ -847,10 +1261,16 @@ class EmacsSyncClient(
                 val localFileName = "$slug-$ts.svgz"
                 offlineFileName = localFileName
                 val blankB64 = buildBlankSvgzBase64(width, height)
+                if (blankB64.isNotEmpty()) {
+                    synchronized(sketchSvgzCacheLock) {
+                        sketchSvgzCache[localFileName] = blankB64
+                    }
+                }
+                val ln = afterLine ?: (current.blocks.lastOrNull()?.endLine ?: 1)
                 val newBlock = OrgBlock.InkCanvasBlock(
                     blockId = "ink-offline-$ts",
-                    startLine = afterLine ?: (current.blocks.lastOrNull()?.endLine ?: 1),
-                    endLine = afterLine ?: (current.blocks.lastOrNull()?.endLine ?: 1),
+                    startLine = ln,
+                    endLine = ln,
                     fileName = localFileName,
                     linkText = "[[file:images/$localFileName]]",
                     width = width,
@@ -859,8 +1279,8 @@ class EmacsSyncClient(
                     yRuling = 40,
                     svgzBase64 = blankB64
                 )
-                _activeSnapshot.update { cur ->
-                    if (cur != null && cur.nodeId == nodeId) cur.copy(blocks = cur.blocks + newBlock) else cur
+                mutateActiveSnapshotOptimistically(nodeId, updateSummaries = true) { cur ->
+                    cur.copy(blocks = insertBlockAfterLine(cur.blocks, afterLine, newBlock))
                 }
             }
         }
@@ -882,15 +1302,10 @@ class EmacsSyncClient(
         linkText: String = "",
         deleteFileOnDisk: Boolean = true
     ) {
-        // Optimistically remove ink block from active snapshot immediately
-        _activeSnapshot.update { cur ->
-            if (cur != null && cur.nodeId == nodeId) {
-                cur.copy(blocks = cur.blocks.filterNot {
-                    it is OrgBlock.InkCanvasBlock && it.fileName == fileName
-                })
-            } else {
-                cur
-            }
+        mutateActiveSnapshotOptimistically(nodeId, updateSummaries = true) { cur ->
+            cur.copy(blocks = cur.blocks.filterNot {
+                it is OrgBlock.InkCanvasBlock && it.fileName == fileName
+            })
         }
 
         // Cancel pending debounce commits for this file and release retained native session
@@ -899,11 +1314,28 @@ class EmacsSyncClient(
             runCatching { abandoned.exportSvgzBase64Provider(false) }
         }
         inFlightRecoverySeq.remove(fileName)
+        inFlightInkCommits.remove(fileName)
+        synchronized(sketchSvgzCacheLock) {
+            sketchSvgzCache.remove(fileName)
+        }
+        if (knownEtags.remove(fileName) != null) {
+            persistKnownEtagsToDisk()
+        }
         clearRecovery(fileName)
 
-        // Cancel and purge any pending offline ink commits for this file
+        if (deleteFileOnDisk) {
+            appContext?.let { ctx ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { AudioSketchRecorder.deleteAllForSketch(ctx, fileName) }
+                }
+            }
+        }
+
+        // Cancel and purge any pending offline ink commits or creations for this file
         synchronized(queueLock) {
-            offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == fileName }
+            offlineMutationQueue.removeAll {
+                (it.method == "ink.commit" || it.method == "node.insertInkBlock") && it.fileName == fileName
+            }
             _pendingOfflineCount.value = offlineMutationQueue.size
         }
         persistOfflineQueueToDisk()
@@ -944,8 +1376,8 @@ class EmacsSyncClient(
 
     /**
      * Streams a single stroke `<path .../>` immediately on stylus pen-up, then
-     * schedules a debounced `.svgz` full binary commit (3.0s idle) on a background
-     * IO thread so `.svgz` gzip compression + Base64 encoding never block the UI thread.
+     * schedules a debounced `.svgz` full binary commit on a background IO thread
+     * so `.svgz` gzip compression + Base64 encoding never block the UI thread.
      */
     fun streamStrokeAndScheduleCommit(
         nodeId: String,
@@ -955,7 +1387,6 @@ class EmacsSyncClient(
         canvasHeight: Int,
         exportSvgzBase64Provider: (Boolean) -> String
     ) {
-        // Only update snapshot dimensions synchronously if the canvas actually grew
         _activeSnapshot.update { cur ->
             val targetBlock = if (cur != null && cur.nodeId == nodeId) {
                 cur.blocks.firstOrNull {
@@ -1017,8 +1448,7 @@ class EmacsSyncClient(
 
     /**
      * Asynchronously exports and commits any pending debounced `.svgz` ink changes
-     * on `Dispatchers.IO` (e.g. when closing the zoomed editor overlay or switching nodes)
-     * so `.svgz` gzip compression and Base64 encoding never block the UI thread.
+     * on `Dispatchers.IO` so `.svgz` gzip compression and Base64 encoding never block the UI thread.
      */
     fun flushPendingInkCommits() {
         val keys = pendingInkCommits.keys.toList()
@@ -1064,22 +1494,21 @@ class EmacsSyncClient(
         canvasHeight: Int,
         svgzBase64: String
     ) {
-        _activeSnapshot.update { cur ->
-            if (cur != null && cur.nodeId == nodeId) {
-                cur.copy(blocks = cur.blocks.map { blk ->
-                    if (blk is OrgBlock.InkCanvasBlock && blk.fileName == fileName) {
-                        blk.copy(
-                            width = canvasWidth,
-                            height = canvasHeight,
-                            svgzBase64 = svgzBase64
-                        )
-                    } else {
-                        blk
-                    }
-                })
-            } else {
-                cur
-            }
+        synchronized(sketchSvgzCacheLock) {
+            sketchSvgzCache[fileName] = svgzBase64
+        }
+        mutateActiveSnapshotOptimistically(nodeId) { cur ->
+            cur.copy(blocks = cur.blocks.map { blk ->
+                if (blk is OrgBlock.InkCanvasBlock && blk.fileName == fileName) {
+                    blk.copy(
+                        width = canvasWidth,
+                        height = canvasHeight,
+                        svgzBase64 = svgzBase64
+                    )
+                } else {
+                    blk
+                }
+            })
         }
     }
 
@@ -1096,7 +1525,6 @@ class EmacsSyncClient(
         }
         if (svgzBase64.isEmpty()) return
         updateLocalBlockSvgz(nodeId, fileName, canvasWidth, canvasHeight, svgzBase64)
-        // Callers are on the UI thread: keep OCR, recovery-file I/O and JSON building off it.
         scope.launch(Dispatchers.IO) { commitSvgz(nodeId, fileName, canvasWidth, canvasHeight, svgzBase64) }
     }
 
@@ -1127,22 +1555,74 @@ class EmacsSyncClient(
     /** Node each conflicted sketch belongs to, so the resolution RPC can locate its file. */
     private val conflictNodeIds = ConcurrentHashMap<String, String>()
 
+    private fun markInkInFlight(fileName: String, seq: Long) {
+        if (fileName.isEmpty()) return
+        inFlightInkCommits.computeIfAbsent(fileName) { ConcurrentHashMap.newKeySet() }.add(seq)
+    }
+
+    private fun unmarkInkInFlight(fileName: String, seq: Long) {
+        if (fileName.isEmpty()) return
+        inFlightInkCommits.computeIfPresent(fileName) { _, set ->
+            set.remove(seq)
+            if (set.isEmpty()) null else set
+        }
+    }
+
+    /**
+     * True if [fileName] has uncommitted debounced strokes, an in-flight `ink.commit` RPC awaiting
+     * Emacs's response, or a queued offline `ink.commit` awaiting replay.
+     */
+    private fun hasLocalPendingInk(fileName: String): Boolean {
+        if (fileName.isEmpty()) return false
+        if (pendingInkCommits.containsKey(fileName)) return true
+        if (inFlightInkCommits[fileName]?.isNotEmpty() == true) return true
+        synchronized(queueLock) {
+            if (offlineMutationQueue.any { it.method == "ink.commit" && it.fileName == fileName }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun sendInkCommit(params: JSONObject) {
         val file = params.optString("fileName")
         params.optString("nodeId").takeIf { it.isNotEmpty() }?.let { conflictNodeIds[file] = it }
-        trackSketchSize(file, params.optString("svgzBase64").length)
-        knownEtags[file]?.let { if (!params.has("baseEtag")) params.put("baseEtag", it) }
+        val b64 = params.optString("svgzBase64")
+        trackSketchSize(file, b64.length)
+        if (b64.isNotEmpty()) {
+            synchronized(sketchSvgzCacheLock) {
+                sketchSvgzCache[file] = b64
+            }
+        }
+        if (!params.has("baseEtag") || params.optString("baseEtag").isEmpty()) {
+            val etag = synchronized(queueLock) {
+                offlineMutationQueue.firstOrNull {
+                    it.method == "ink.commit" && it.fileName == file && it.baseEtag.isNotEmpty()
+                }?.baseEtag
+            } ?: knownEtags[file]
+            if (!etag.isNullOrEmpty()) {
+                params.put("baseEtag", etag)
+            }
+        }
         val paramsJson = params.toString()
         val commitSeq = recoveryCommitSeq.incrementAndGet()
         inFlightRecoverySeq[file] = commitSeq
+        markInkInFlight(file, commitSeq)
         writeRecovery(file, paramsJson)
-        sendRpc(
+        val sent = sendRpc(
             method = "ink.commit",
             params = params,
             queueIfOffline = true,
-            preSerializedParams = paramsJson
+            preSerializedParams = paramsJson,
+            onRpcError = { _, _ ->
+                unmarkInkInFlight(file, commitSeq)
+            }
         ) { result ->
+            unmarkInkInFlight(file, commitSeq)
             onInkCommitResult(file, result, commitSeq)
+        }
+        if (!sent) {
+            unmarkInkInFlight(file, commitSeq)
         }
     }
 
@@ -1150,22 +1630,25 @@ class EmacsSyncClient(
         val shouldClear = if (commitSeq != null) {
             inFlightRecoverySeq.remove(file, commitSeq)
         } else {
-            !inFlightRecoverySeq.containsKey(file)
+            inFlightRecoverySeq.remove(file)
+            true
         }
-        if (shouldClear) {
+        if (shouldClear && inFlightInkCommits[file]?.isNotEmpty() != true) {
             clearRecovery(file)
         }
-        val etag = result.optString("etag", "")
+        val etag = result.optString("etag", "").takeIf { it != "null" }.orEmpty()
         if (result.optBoolean("conflict", false)) {
             _conflictedFiles.update { it + file }
         } else {
             _conflictedFiles.update { it - file }
         }
-        if (etag.isNotEmpty()) knownEtags[file] = etag
+        if (etag.isNotEmpty()) {
+            knownEtags[file] = etag
+            persistKnownEtagsToDisk()
+        }
     }
 
     // --- D2: crash-recovery snapshots (one file per sketch, deleted once Emacs acks the commit) ---
-    // Getter (not an initialiser): safe if read during startup.
     private val recoveryDir: File? get() = cacheDir?.let { File(it, "recovery").apply { mkdirs() } }
 
     private fun recoveryFile(fileName: String): File? =
@@ -1179,9 +1662,9 @@ class EmacsSyncClient(
             val f = recoveryFile(fileName) ?: return
             runCatching {
                 val tmp = File(f.parentFile, f.name + ".tmp")
-                tmp.writeText(paramsJson)
+                tmp.writeText(paramsJson, Charsets.UTF_8)
                 if (!tmp.renameTo(f)) {
-                    f.writeText(paramsJson)
+                    f.writeText(paramsJson, Charsets.UTF_8)
                     tmp.delete()
                 }
             }
@@ -1193,6 +1676,9 @@ class EmacsSyncClient(
         scope.launch(Dispatchers.IO) {
             synchronized(recoveryFileLock) {
                 if (inFlightRecoverySeq.containsKey(fileName)) return@synchronized
+                if (synchronized(queueLock) { offlineMutationQueue.any { it.method == "ink.commit" && it.fileName == fileName } }) {
+                    return@synchronized
+                }
                 runCatching { recoveryFile(fileName)?.delete() }
             }
         }
@@ -1207,11 +1693,10 @@ class EmacsSyncClient(
         val corruptFiles = mutableListOf<File>()
         for (f in files) {
             val res = runCatching {
-                val text = f.readText()
+                val text = f.readText(Charsets.UTF_8)
                 val params = JSONObject(text)
-                val entry = queuedMutation("ink.commit", params, text)
                 synchronized(queueLock) {
-                    offlineMutationQueue.add(entry)
+                    enqueueEntryLocked("ink.commit", params, text)
                 }
                 AppLogger.i("SyncClient", "Recovered unsaved sketch ${params.optString("fileName")} after restart")
             }
@@ -1287,6 +1772,7 @@ class EmacsSyncClient(
         commitDebounceJobs.remove(file)?.cancel()
         pendingInkCommits.remove(file)?.let { abandoned -> runCatching { abandoned.exportSvgzBase64Provider(false) } }
         inFlightRecoverySeq.remove(file)
+        inFlightInkCommits.remove(file)
         synchronized(queueLock) {
             offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == file }
             _pendingOfflineCount.value = offlineMutationQueue.size
@@ -1301,8 +1787,16 @@ class EmacsSyncClient(
         if (conflict.nodeId.isNotEmpty()) params.put("nodeId", conflict.nodeId)
         if (mergedSvgzBase64 != null) params.put("svgzBase64", mergedSvgzBase64)
         val sent = sendRpc("ink.resolveConflict", params, onError = { msg -> onDone(msg) }) { r ->
-            r.optString("etag").takeIf { it.isNotEmpty() }?.let { knownEtags[file] = it }
-            r.optString("svgzBase64").takeIf { it.isNotEmpty() }?.let { _sketchReloads.tryEmit(file to it) }
+            r.optString("etag").takeIf { it.isNotEmpty() && it != "null" }?.let {
+                knownEtags[file] = it
+                persistKnownEtagsToDisk()
+            }
+            r.optString("svgzBase64").takeIf { it.isNotEmpty() && it != "null" }?.let { b64 ->
+                synchronized(sketchSvgzCacheLock) {
+                    sketchSvgzCache[file] = b64
+                }
+                _sketchReloads.tryEmit(file to b64)
+            }
             if (r.optInt("remainingConflicts", 0) == 0) {
                 _conflictedFiles.update { it - file }
                 conflictNodeIds.remove(file)
@@ -1316,28 +1810,104 @@ class EmacsSyncClient(
     /** A2: list historical snapshots of a sketch. */
     fun fetchSketchHistory(nodeId: String, fileName: String, onResult: (List<String>) -> Unit) {
         val p = JSONObject().put("nodeId", nodeId).put("fileName", fileName)
-        sendRpc("ink.history", p) { r -> onResult(r.optJSONArray("snapshots")?.toStringList().orEmpty()) }
+        sendRpc("ink.history", p) { r ->
+            onResult(r.optJSONArray("snapshots")?.let(OrgWireCodec::jsonArrayToStringList).orEmpty())
+        }
     }
 
     /** A2: restore a snapshot; returns new base64 svgz to reload in the canvas. */
     fun revertSketch(nodeId: String, fileName: String, snapshot: String, onResult: (String) -> Unit) {
         val p = JSONObject().put("nodeId", nodeId).put("fileName", fileName).put("snapshot", snapshot)
         sendRpc("ink.revert", p) { r ->
-            r.optString("etag").takeIf { it.isNotEmpty() }?.let { knownEtags[fileName] = it }
-            onResult(r.optString("svgzBase64"))
+            r.optString("etag").takeIf { it.isNotEmpty() && it != "null" }?.let {
+                knownEtags[fileName] = it
+                persistKnownEtagsToDisk()
+            }
+            val b64 = r.optString("svgzBase64")
+            if (b64.isNotEmpty() && b64 != "null") {
+                synchronized(sketchSvgzCacheLock) {
+                    sketchSvgzCache[fileName] = b64
+                }
+            }
+            onResult(b64)
         }
     }
 
-    private fun isConnected(): Boolean {
+    fun isConnected(): Boolean {
         val st = _connectionState.value
-        return st == ConnectionState.CONNECTED_ADB || st == ConnectionState.CONNECTED_NETWORK
+        return (st == ConnectionState.CONNECTED_ADB || st == ConnectionState.CONNECTED_NETWORK) && sessionEstablished
     }
 
     private fun isConnectedOrConnecting(): Boolean {
         val st = _connectionState.value
-        return st == ConnectionState.CONNECTED_ADB ||
-            st == ConnectionState.CONNECTED_NETWORK ||
+        return ((st == ConnectionState.CONNECTED_ADB || st == ConnectionState.CONNECTED_NETWORK) && sessionEstablished) ||
             st == ConnectionState.CONNECTING
+    }
+
+    /** Must be called while holding [queueLock]. Preserves original `baseEtag` across coalesced `ink.commit`s. */
+    private fun enqueueEntryLocked(
+        method: String,
+        params: JSONObject,
+        preSerializedParams: String? = null
+    ) {
+        val targetNodeId = params.optString("nodeId", "").takeIf { it != "null" }.orEmpty()
+        val targetFileName = params.optString("fileName", "").takeIf { it != "null" }.orEmpty()
+        val targetKey = params.optString("key", "").takeIf { it != "null" }.orEmpty()
+
+        when (method) {
+            "ink.commit" -> {
+                if (targetFileName.isNotEmpty()) {
+                    var preservedBaseEtag: String? = null
+                    offlineMutationQueue.removeAll { existing ->
+                        val sameSketch = existing.method == "ink.commit" &&
+                            existing.fileName == targetFileName &&
+                            (existing.nodeId == targetNodeId || existing.nodeId.isEmpty() || targetNodeId.isEmpty())
+                        if (sameSketch && preservedBaseEtag == null && existing.baseEtag.isNotEmpty()) {
+                            preservedBaseEtag = existing.baseEtag
+                        }
+                        sameSketch
+                    }
+                    val effectiveEtag = preservedBaseEtag
+                        ?: params.optString("baseEtag", "").takeIf { it.isNotEmpty() && it != "null" }
+                        ?: knownEtags[targetFileName]
+                    if (!effectiveEtag.isNullOrEmpty() && params.optString("baseEtag", "") != effectiveEtag) {
+                        params.put("baseEtag", effectiveEtag)
+                        offlineMutationQueue.add(queuedMutation(method, params, params.toString()))
+                        return
+                    }
+                }
+            }
+            "node.updateHeader" -> {
+                if (targetNodeId.isNotEmpty()) {
+                    var mergedParams: JSONObject? = null
+                    offlineMutationQueue.removeAll { item ->
+                        if (item.method != "node.updateHeader" || item.nodeId != targetNodeId) {
+                            return@removeAll false
+                        }
+                        val p = runCatching { JSONObject(item.paramsJson) }.getOrNull() ?: return@removeAll false
+                        val keys = params.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            p.put(k, params.opt(k))
+                        }
+                        mergedParams = p
+                        true
+                    }
+                    mergedParams?.let { merged ->
+                        offlineMutationQueue.add(queuedMutation(method, merged))
+                        return
+                    }
+                }
+            }
+            "node.setProperty" -> {
+                if (targetNodeId.isNotEmpty() && targetKey.isNotEmpty()) {
+                    offlineMutationQueue.removeAll {
+                        it.method == "node.setProperty" && it.nodeId == targetNodeId && it.key == targetKey
+                    }
+                }
+            }
+        }
+        offlineMutationQueue.add(queuedMutation(method, params, preSerializedParams ?: params.toString()))
     }
 
     private fun enqueueOfflineMutation(
@@ -1345,49 +1915,8 @@ class EmacsSyncClient(
         params: JSONObject,
         preSerializedParams: String? = null
     ) {
-        val entry = queuedMutation(method, params, preSerializedParams ?: params.toString())
         synchronized(queueLock) {
-            when (method) {
-                "ink.commit" -> {
-                    if (entry.fileName.isNotEmpty()) {
-                        offlineMutationQueue.removeAll {
-                            it.method == "ink.commit" && it.nodeId == entry.nodeId && it.fileName == entry.fileName
-                        }
-                    }
-                }
-                "node.updateHeader" -> {
-                    if (entry.nodeId.isNotEmpty()) {
-                        var mergedParams: JSONObject? = null
-                        offlineMutationQueue.removeAll { item ->
-                            if (item.method != "node.updateHeader" || item.nodeId != entry.nodeId) {
-                                return@removeAll false
-                            }
-                            val p = runCatching { JSONObject(item.paramsJson) }.getOrNull() ?: return@removeAll false
-                            val keys = params.keys()
-                            while (keys.hasNext()) {
-                                val k = keys.next()
-                                p.put(k, params.opt(k))
-                            }
-                            mergedParams = p
-                            true
-                        }
-                        mergedParams?.let { merged ->
-                            offlineMutationQueue.add(queuedMutation(method, merged))
-                            _pendingOfflineCount.value = offlineMutationQueue.size
-                            persistOfflineQueueToDisk()
-                            return
-                        }
-                    }
-                }
-                "node.setProperty" -> {
-                    if (entry.nodeId.isNotEmpty() && entry.key.isNotEmpty()) {
-                        offlineMutationQueue.removeAll {
-                            it.method == "node.setProperty" && it.nodeId == entry.nodeId && it.key == entry.key
-                        }
-                    }
-                }
-            }
-            offlineMutationQueue.add(entry)
+            enqueueEntryLocked(method, params, preSerializedParams)
             _pendingOfflineCount.value = offlineMutationQueue.size
         }
         persistOfflineQueueToDisk()
@@ -1399,11 +1928,14 @@ class EmacsSyncClient(
         params: JSONObject,
         queueIfOffline: Boolean = false,
         preSerializedParams: String? = null,
+        allowDuringHandshake: Boolean = false,
         onError: ((String) -> Unit)? = null,
+        onRpcError: ((Int, String) -> Unit)? = null,
         onResult: ((JSONObject) -> Unit)? = null
     ): Boolean {
         val ws = webSocket
-        if (ws == null || !isConnected()) {
+        val canSendNow = ws != null && (allowDuringHandshake || isConnected())
+        if (!canSendNow) {
             if (queueIfOffline) {
                 enqueueOfflineMutation(method, params, preSerializedParams)
             }
@@ -1412,12 +1944,18 @@ class EmacsSyncClient(
 
         val id = rpcIdGenerator.getAndIncrement()
         pendingMethods[id] = method
+        pendingSentAtMs[id] = System.currentTimeMillis()
         if (onResult != null) {
             pendingCallbacks[id] = onResult
         }
-        if (onError != null) {
-            pendingErrorCallbacks[id] = onError
+        if (onError != null || onRpcError != null) {
+            pendingErrorCallbacks[id] = { code, msg ->
+                onRpcError?.invoke(code, msg)
+                onError?.invoke(msg)
+            }
         }
+        ensureRpcTimeoutReaperRunning()
+
         val payload = if (preSerializedParams != null) {
             "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${JSONObject.quote(method)},\"params\":$preSerializedParams}"
         } else {
@@ -1428,62 +1966,168 @@ class EmacsSyncClient(
                 put("params", params)
             }.toString()
         }
-        val sent = ws.send(payload)
+        val sent = ws!!.send(payload)
         if (!sent) {
             pendingCallbacks.remove(id)
             pendingErrorCallbacks.remove(id)
             pendingMethods.remove(id)
+            pendingSentAtMs.remove(id)
             if (queueIfOffline) enqueueOfflineMutation(method, params, preSerializedParams)
         }
         return sent
     }
 
-    /** Replays queued edits in order; stops (keeping the rest queued) as soon as a send fails. */
+    /** Launches durable sequential offline queue replay. */
     private fun flushOfflineMutationQueue() {
-        synchronized(flushLock) {
-            while (true) {
-                val item = synchronized(queueLock) { offlineMutationQueue.peek() } ?: break
-                val params = runCatching { JSONObject(item.paramsJson) }.getOrNull()
-                val sent = when {
-                    params == null -> true // corrupt entry: drop it rather than block the queue
-                    item.method == "ink.commit" ->
-                        sendRpc(
-                            method = item.method,
-                            params = params,
-                            queueIfOffline = false,
-                            preSerializedParams = item.paramsJson
-                        ) { onInkCommitResult(item.fileName, it) }
-                    else -> sendRpc(
-                        method = item.method,
-                        params = params,
-                        queueIfOffline = false,
-                        preSerializedParams = item.paramsJson
-                    )
-                }
-                if (!sent) break
-                synchronized(queueLock) {
-                    offlineMutationQueue.remove(item)
-                }
-            }
-            _pendingOfflineCount.value = synchronized(queueLock) { offlineMutationQueue.size }
+        scope.launch {
+            flushOfflineMutationQueueSuspend()
         }
-        persistOfflineQueueToDisk()
     }
 
-    private fun summaryFromSnapshot(snap: OrgNodeSnapshot): OrgNodeSummary =
-        OrgNodeSummary(
-            nodeId = snap.nodeId,
-            filePath = snap.filePath,
-            level = snap.header.level,
-            todoKeyword = snap.header.todoKeyword,
-            priority = snap.header.priority,
-            title = snap.header.title.ifEmpty { "Untitled" },
-            tags = snap.header.tags
-        )
+    /**
+     * Replays queued mutations strictly sequentially in causal order and removes each item from
+     * [offlineMutationQueue] + [OfflinePersistence] ONLY after Emacs acknowledges it (or rejects
+     * it with a terminal non-auth JSON-RPC error such as `-32602`). If transport drops mid-replay,
+     * all unacknowledged items remain durably queued for the next reconnect.
+     */
+    private suspend fun flushOfflineMutationQueueSuspend() {
+        cacheLoaded.await()
+        replayMutex.withLock {
+            while (isConnected()) {
+                val item = synchronized(queueLock) { offlineMutationQueue.peek() } ?: break
+                val params = runCatching { JSONObject(item.paramsJson) }.getOrNull()
+                if (params == null) {
+                    synchronized(queueLock) {
+                        offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
+                        _pendingOfflineCount.value = offlineMutationQueue.size
+                    }
+                    persistOfflineQueueToDisk()
+                    continue
+                }
+
+                val isInkCommit = item.method == "ink.commit" && item.fileName.isNotEmpty()
+                val replayCommitSeq = if (isInkCommit) recoveryCommitSeq.incrementAndGet() else null
+                if (isInkCommit && replayCommitSeq != null) {
+                    inFlightRecoverySeq[item.fileName] = replayCommitSeq
+                    markInkInFlight(item.fileName, replayCommitSeq)
+                }
+
+                val ackDeferred = CompletableDeferred<ReplayOutcome>()
+                val sent = sendRpc(
+                    method = item.method,
+                    params = params,
+                    queueIfOffline = false,
+                    preSerializedParams = item.paramsJson,
+                    onRpcError = { code, msg ->
+                        if (code == RPC_ERR_DISCONNECTED || code == RPC_ERR_TIMEOUT) {
+                            ackDeferred.complete(ReplayOutcome.TransportDropped)
+                        } else {
+                            ackDeferred.complete(ReplayOutcome.ServerError(code, msg))
+                        }
+                    },
+                    onResult = { result ->
+                        ackDeferred.complete(ReplayOutcome.Acked(result))
+                    }
+                )
+
+                if (!sent) {
+                    if (isInkCommit && replayCommitSeq != null) {
+                        unmarkInkInFlight(item.fileName, replayCommitSeq)
+                    }
+                    break
+                }
+
+                val outcome = ackDeferred.await()
+                if (isInkCommit && replayCommitSeq != null) {
+                    unmarkInkInFlight(item.fileName, replayCommitSeq)
+                }
+
+                when (outcome) {
+                    is ReplayOutcome.Acked -> {
+                        synchronized(queueLock) {
+                            offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
+                            _pendingOfflineCount.value = offlineMutationQueue.size
+                        }
+                        persistOfflineQueueToDisk()
+                        if (isInkCommit) {
+                            onInkCommitResult(item.fileName, outcome.result, replayCommitSeq)
+                        } else if (outcome.result.has("nodeId") && outcome.result.has("header")) {
+                            updateActiveSnapshot(outcome.result)
+                        }
+                    }
+                    is ReplayOutcome.ServerError -> {
+                        if (outcome.code == RPC_ERR_UNAUTHENTICATED) {
+                            // Auth expired/rejected: keep item queued!
+                            break
+                        }
+                        // Terminal server-side rejection (e.g. -32602 invalid params / deleted target):
+                        // drop the poisoned entry so subsequent valid mutations are not blocked forever.
+                        AppLogger.w(
+                            "SyncClient",
+                            "Dropping rejected offline mutation ${item.method} (code=${outcome.code}): ${outcome.message}"
+                        )
+                        synchronized(queueLock) {
+                            offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
+                            _pendingOfflineCount.value = offlineMutationQueue.size
+                        }
+                        persistOfflineQueueToDisk()
+                    }
+                    ReplayOutcome.TransportDropped -> {
+                        // Socket dropped mid-replay: keep item and remaining queue intact!
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mutateActiveSnapshotOptimistically(
+        nodeId: String,
+        updateSummaries: Boolean = false,
+        transform: (OrgNodeSnapshot) -> OrgNodeSnapshot
+    ) {
+        var updatedSnapshot: OrgNodeSnapshot? = null
+        _activeSnapshot.update { cur ->
+            if (cur != null && cur.nodeId == nodeId) {
+                transform(cur).also { updatedSnapshot = it }
+            } else {
+                cur
+            }
+        }
+        updatedSnapshot?.let { saveSnapshotToCache(it, updateSummaries = updateSummaries) }
+    }
 
     private fun updateActiveSnapshot(obj: JSONObject) {
         val prev = _activeSnapshot.value
-        val parsed = parseSnapshot(obj)
+        var etagsDirtied = false
+        val parsed = OrgWireCodec.parseSnapshot(obj) { fileName, blockEtag, svgzBase64 ->
+            if (!svgzBase64.isNullOrEmpty() && !hasLocalPendingInk(fileName)) {
+                synchronized(sketchSvgzCacheLock) {
+                    sketchSvgzCache[fileName] = svgzBase64
+                }
+            }
+            if (!hasLocalPendingInk(fileName)) {
+                if (blockEtag != null) {
+                    if (knownEtags.put(fileName, blockEtag) != blockEtag) {
+                        etagsDirtied = true
+                    }
+                } else if (svgzBase64 != null) {
+                    val prevB64 = prev?.blocks
+                        ?.filterIsInstance<OrgBlock.InkCanvasBlock>()
+                        ?.firstOrNull { it.fileName == fileName }
+                        ?.svgzBase64
+                    if (prevB64 != null && prevB64 != svgzBase64) {
+                        if (knownEtags.remove(fileName) != null) {
+                            etagsDirtied = true
+                        }
+                    }
+                }
+            }
+        }
+        if (etagsDirtied) {
+            persistKnownEtagsToDisk()
+        }
+
         // A refile gives the same heading (and its sketches) a new nodeId; queued ink must follow it.
         if (prev != null && prev.nodeId != parsed.nodeId) rebindMovedSketches(prev, parsed)
         val snap = preservePendingInk(parsed)
@@ -1492,21 +2136,12 @@ class EmacsSyncClient(
             val prevInk = prev.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>().associateBy { it.fileName }
             for (blk in snap.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>()) {
                 val b64 = blk.svgzBase64 ?: continue
-                if (!pendingInkCommits.containsKey(blk.fileName) && prevInk[blk.fileName]?.svgzBase64 != b64) {
+                if (!hasLocalPendingInk(blk.fileName) && prevInk[blk.fileName]?.svgzBase64 != b64) {
                     _sketchReloads.tryEmit(blk.fileName to b64)
                 }
             }
         }
-        saveCachedSnapshotToDisk(snap.nodeId, obj)
-        if (snap.nodeId.isNotEmpty()) {
-            val summary = summaryFromSnapshot(snap)
-            val updatedHistory = (listOf(summary) + _nodeSummaries.value.filterNot { it.nodeId == snap.nodeId })
-                .take(50)
-            if (updatedHistory != _nodeSummaries.value) {
-                _nodeSummaries.value = updatedHistory
-                saveCachedSummariesToDisk(updatedHistory)
-            }
-        }
+        saveSnapshotToCache(snap, updateSummaries = true)
     }
 
     /**
@@ -1530,7 +2165,9 @@ class EmacsSyncClient(
                 if (item.nodeId == oldId && item.fileName in moved) {
                     val params = runCatching { JSONObject(item.paramsJson).put("nodeId", newId) }.getOrNull()
                     if (params != null) queuedMutation(item.method, params) else item
-                } else item
+                } else {
+                    item
+                }
             }
             offlineMutationQueue.clear()
             offlineMutationQueue.addAll(rebound)
@@ -1540,28 +2177,63 @@ class EmacsSyncClient(
     }
 
     /**
-     * Sketches with uncommitted local strokes keep their local bytes: an echoed snapshot from Emacs
-     * carries the older on-disk copy and would otherwise make the canvas reload over fresh strokes.
+     * Sketches with uncommitted, in-flight, or queued offline strokes keep their local bytes and
+     * dimensions so an echoed/pushed snapshot from Emacs never clobbers local tablet ink.
      */
     private fun preservePendingInk(snap: OrgNodeSnapshot): OrgNodeSnapshot {
-        if (pendingInkCommits.isEmpty()) return snap
         val cur = _activeSnapshot.value?.takeIf { it.nodeId == snap.nodeId } ?: return snap
-        val local = cur.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>()
-            .filter { pendingInkCommits.containsKey(it.fileName) }
+        val localPendingBlocks = cur.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>()
+            .filter { hasLocalPendingInk(it.fileName) }
             .associateBy { it.fileName }
-        if (local.isEmpty()) return snap
-        return snap.copy(blocks = snap.blocks.map { blk ->
-            val mine = (blk as? OrgBlock.InkCanvasBlock)?.let { local[it.fileName] }
-            if (mine != null) blk.copy(svgzBase64 = mine.svgzBase64) else blk
-        })
+        val queuedInsertFileNames = synchronized(queueLock) {
+            offlineMutationQueue
+                .filter { it.method == "node.insertInkBlock" && it.nodeId == snap.nodeId && it.fileName.isNotEmpty() }
+                .map { it.fileName }
+                .toSet()
+        }
+        val missingQueuedBlocks = if (queuedInsertFileNames.isEmpty()) {
+            emptyList()
+        } else {
+            val remoteNames = snap.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>().map { it.fileName }.toSet()
+            cur.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>()
+                .filter { it.fileName in queuedInsertFileNames && it.fileName !in remoteNames }
+        }
+        if (localPendingBlocks.isEmpty() && missingQueuedBlocks.isEmpty()) return snap
+        val mergedBlocks = snap.blocks.map { blk ->
+            val mine = (blk as? OrgBlock.InkCanvasBlock)?.let { localPendingBlocks[it.fileName] }
+            if (mine != null) {
+                blk.copy(
+                    width = mine.width,
+                    height = mine.height,
+                    svgzBase64 = mine.svgzBase64 ?: blk.svgzBase64
+                )
+            } else {
+                blk
+            }
+        } + missingQueuedBlocks
+        return snap.copy(blocks = mergedBlocks)
     }
 
-    /** Coalesces bursts (echoed edits) and serializes writes so stale snapshots never overwrite newer ones. */
-    private fun saveCachedSnapshotToDisk(nodeId: String, obj: JSONObject) {
+    /**
+     * Persists [snapshot] to [OfflinePersistence] (coalescing rapid bursts on `Dispatchers.IO` and
+     * pruning `snapshot:*` LRU entries) and optionally updates the sidebar history list.
+     */
+    private fun saveSnapshotToCache(snapshot: OrgNodeSnapshot, updateSummaries: Boolean = false) {
+        if (updateSummaries && snapshot.nodeId.isNotEmpty()) {
+            val summary = OrgWireCodec.summaryFromSnapshot(snapshot)
+            val updatedHistory = (listOf(summary) + _nodeSummaries.value.filterNot { it.nodeId == snapshot.nodeId })
+                .take(50)
+            if (updatedHistory != _nodeSummaries.value) {
+                _nodeSummaries.value = updatedHistory
+                saveCachedSummariesToDisk(updatedHistory)
+            }
+        }
+
         val db = store ?: return
-        latestSnapshotToSave.set(nodeId to obj)
+        latestSnapshotToSave.set(snapshot)
         if (!snapshotSaveRunning.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
+            cacheLoaded.await()
             var ownsLock = true
             try {
                 while (true) {
@@ -1575,14 +2247,14 @@ class EmacsSyncClient(
                         }
                         break
                     }
-                    val (id, latest) = next
                     runCatching {
-                        val text = latest.toString()
-                        if (id.isNotEmpty()) {
-                            db.putKv(OfflineStore.snapshotKey(id), text)
-                            db.putKv(OfflineStore.KEY_ACTIVE_NODE, id)
+                        val text = OrgWireCodec.serializeSnapshot(next, HashMap(knownEtags))
+                        if (next.nodeId.isNotEmpty()) {
+                            db.putKv(OfflinePersistence.snapshotKey(next.nodeId), text)
+                            db.putKv(OfflinePersistence.KEY_ACTIVE_NODE, next.nodeId)
+                            db.pruneSnapshotsLru(OfflinePersistence.DEFAULT_MAX_SNAPSHOTS)
                         } else {
-                            db.putKv(OfflineStore.KEY_ACTIVE_SNAPSHOT, text)
+                            db.putKv(OfflinePersistence.KEY_ACTIVE_SNAPSHOT, text)
                         }
                     }
                 }
@@ -1592,55 +2264,80 @@ class EmacsSyncClient(
         }
     }
 
+    private fun persistKnownEtagsToDisk() {
+        val db = store ?: return
+        etagPersistDirty.set(true)
+        if (!etagPersistRunning.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            cacheLoaded.await()
+            try {
+                while (etagPersistDirty.getAndSet(false)) {
+                    runCatching {
+                        val json = OrgWireCodec.serializeStringMap(HashMap(knownEtags))
+                        db.putKv(OfflinePersistence.KEY_KNOWN_ETAGS, json)
+                    }
+                }
+            } finally {
+                etagPersistRunning.set(false)
+                if (etagPersistDirty.get() && etagPersistRunning.compareAndSet(false, true)) {
+                    persistKnownEtagsToDisk()
+                }
+            }
+        }
+    }
+
     private fun loadCachedSnapshotForNode(nodeId: String): OrgNodeSnapshot? {
         val db = store ?: return null
         return runCatching {
-            db.getKv(OfflineStore.snapshotKey(nodeId))?.let { parseSnapshot(JSONObject(it)) }
+            db.getKv(OfflinePersistence.snapshotKey(nodeId))?.let { raw ->
+                OrgWireCodec.parseSnapshot(raw) { fileName, blockEtag, svgzBase64 ->
+                    if (blockEtag != null && !knownEtags.containsKey(fileName)) {
+                        knownEtags[fileName] = blockEtag
+                    }
+                    if (!svgzBase64.isNullOrEmpty()) {
+                        synchronized(sketchSvgzCacheLock) {
+                            sketchSvgzCache[fileName] = svgzBase64
+                        }
+                    }
+                }
+            }
         }.getOrNull()
     }
 
     private fun saveCachedSummariesToDisk(summaries: List<OrgNodeSummary>) {
         val db = store ?: return
         scope.launch(Dispatchers.IO) {
+            cacheLoaded.await()
             runCatching {
-                val arr = JSONArray()
-                for (s in summaries) {
-                    arr.put(JSONObject().apply {
-                        put("nodeId", s.nodeId)
-                        put("filePath", s.filePath)
-                        put("level", s.level)
-                        put("todoKeyword", s.todoKeyword ?: JSONObject.NULL)
-                        put("priority", s.priority ?: JSONObject.NULL)
-                        put("title", s.title)
-                        put("tags", JSONArray(s.tags))
-                        put("scheduled", s.scheduled ?: JSONObject.NULL)
-                        put("deadline", s.deadline ?: JSONObject.NULL)
-                        put("sketchCount", s.sketchCount)
-                    })
-                }
-                db.putKv(OfflineStore.KEY_SUMMARIES, arr.toString())
+                db.putKv(OfflinePersistence.KEY_SUMMARIES, OrgWireCodec.serializeSummaryList(summaries))
             }
         }
     }
 
-    /** Writes are serialized and stale snapshots skipped, so an older queue can never overwrite a newer one. */
+    /** Writes are serialized after `cacheLoaded` completes, so an uninitialized or older queue never overwrites SQLite. */
     private fun persistOfflineQueueToDisk() {
         val db = store ?: return
-        val seq = queueSeq.incrementAndGet()
-        val snapshotQueue = synchronized(queueLock) {
-            offlineMutationQueue.map { it.method to it.paramsJson }
-        }
+        val targetSeq = queueSeq.incrementAndGet()
         scope.launch(Dispatchers.IO) {
+            cacheLoaded.await()
             synchronized(queuePersistLock) {
-                if (seq > queueWrittenSeq) {
+                val (latestSeq, snapshotQueue) = synchronized(queueLock) {
+                    queueSeq.get() to offlineMutationQueue.map { it.method to it.paramsJson }
+                }
+                val maxSeq = maxOf(targetSeq, latestSeq)
+                if (maxSeq > queueWrittenSeq) {
                     val res = runCatching { db.replaceQueue(snapshotQueue) }
-                    if (res.isSuccess) queueWrittenSeq = seq
+                    if (res.isSuccess) {
+                        queueWrittenSeq = maxSeq
+                    } else {
+                        AppLogger.e("SyncClient", "Failed to persist offline queue", res.exceptionOrNull())
+                    }
                 }
             }
         }
     }
 
-    /** Synchronous variant used before deleting crash-recovery files so data is durably persisted first. */
+    /** Synchronous variant used inside [loadCachedStateFromDisk] before deleting crash-recovery files. */
     private fun persistOfflineQueueToDiskSync(): Boolean {
         val db = store ?: return true
         val seq = queueSeq.incrementAndGet()
@@ -1671,43 +2368,38 @@ class EmacsSyncClient(
         scope.launch(Dispatchers.IO) {
             try {
                 runCatching { cacheDir?.let { db.migrateLegacyJson(it) } }
+                runCatching { db.pruneSnapshotsLru(OfflinePersistence.DEFAULT_MAX_SNAPSHOTS) }
                 runCatching { db.pruneOrphanBlobs() }
 
                 runCatching {
-                    val activeJson = db.getKv(OfflineStore.KEY_ACTIVE_NODE)?.let { db.getKv(OfflineStore.snapshotKey(it)) }
-                        ?: db.getKv(OfflineStore.KEY_ACTIVE_SNAPSHOT)
-                    activeJson?.let {
-                        val parsed = parseSnapshot(JSONObject(it))
+                    db.getKv(OfflinePersistence.KEY_KNOWN_ETAGS)?.let { rawEtags ->
+                        for ((file, etag) in OrgWireCodec.parseStringMap(rawEtags)) {
+                            knownEtags.putIfAbsent(file, etag)
+                        }
+                    }
+                }.onFailure { AppLogger.e("SyncClient", "Failed to load known etags", it) }
+
+                runCatching {
+                    val activeJson = db.getKv(OfflinePersistence.KEY_ACTIVE_NODE)
+                        ?.let { db.getKv(OfflinePersistence.snapshotKey(it)) }
+                        ?: db.getKv(OfflinePersistence.KEY_ACTIVE_SNAPSHOT)
+                    activeJson?.let { raw ->
+                        val parsed = OrgWireCodec.parseSnapshot(raw) { fileName, blockEtag, svgzBase64 ->
+                            if (blockEtag != null) knownEtags.putIfAbsent(fileName, blockEtag)
+                            if (!svgzBase64.isNullOrEmpty()) {
+                                synchronized(sketchSvgzCacheLock) {
+                                    sketchSvgzCache[fileName] = svgzBase64
+                                }
+                            }
+                        }
                         // Do not overwrite live data that already arrived before disk load finished.
                         _activeSnapshot.compareAndSet(null, parsed)
                     }
                 }.onFailure { AppLogger.e("SyncClient", "Failed to load cached snapshot", it) }
 
                 runCatching {
-                    db.getKv(OfflineStore.KEY_SUMMARIES)?.let { text ->
-                        val arr = JSONArray(text)
-                        val list = mutableListOf<OrgNodeSummary>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            val nid = obj.optString("nodeId", "")
-                            if (nid.isNotEmpty()) {
-                                list.add(
-                                    OrgNodeSummary(
-                                        nodeId = nid,
-                                        filePath = obj.optString("filePath", ""),
-                                        level = obj.optInt("level", 1),
-                                        todoKeyword = obj.optString("todoKeyword").takeIf { it.isNotEmpty() && it != "null" },
-                                        priority = obj.optString("priority").takeIf { it.isNotEmpty() && it != "null" },
-                                        title = obj.optString("title", "Untitled"),
-                                        tags = obj.optJSONArray("tags")?.toStringList() ?: emptyList(),
-                                        scheduled = obj.optString("scheduled").takeIf { it.isNotEmpty() && it != "null" },
-                                        deadline = obj.optString("deadline").takeIf { it.isNotEmpty() && it != "null" },
-                                        sketchCount = obj.optInt("sketchCount", 0)
-                                    )
-                                )
-                            }
-                        }
-                        val loaded = list.distinctBy { it.nodeId }.take(50)
+                    db.getKv(OfflinePersistence.KEY_SUMMARIES)?.let { text ->
+                        val loaded = OrgWireCodec.parseSummaryList(text).take(50)
                         if (loaded.isNotEmpty() && _nodeSummaries.value.isEmpty()) {
                             _nodeSummaries.compareAndSet(emptyList(), loaded)
                         }
@@ -1715,13 +2407,29 @@ class EmacsSyncClient(
                 }.onFailure { AppLogger.e("SyncClient", "Failed to load cached summaries", it) }
 
                 runCatching {
-                    val queued = db.loadQueue().map { (method, params) ->
-                        runCatching { queuedMutation(method, JSONObject(params), params) }
-                            .getOrElse { QueuedMutation(method, params) }
-                    }
-                    if (queued.isNotEmpty()) {
+                    val persistedEntries = db.loadQueue()
+                    if (persistedEntries.isNotEmpty()) {
                         synchronized(queueLock) {
-                            offlineMutationQueue.addAll(queued)
+                            // Preserve causal order: SQLite persisted entries first, followed by any
+                            // mutations that were enqueued in-memory during startup before disk load finished.
+                            val earlyInMemory = offlineMutationQueue.toList()
+                            offlineMutationQueue.clear()
+                            for ((method, paramsJson) in persistedEntries) {
+                                val parsedParams = runCatching { JSONObject(paramsJson) }.getOrNull()
+                                if (parsedParams != null) {
+                                    enqueueEntryLocked(method, parsedParams, paramsJson)
+                                } else {
+                                    offlineMutationQueue.add(QueuedMutation(method = method, paramsJson = paramsJson))
+                                }
+                            }
+                            for (early in earlyInMemory) {
+                                val parsedParams = runCatching { JSONObject(early.paramsJson) }.getOrNull()
+                                if (parsedParams != null) {
+                                    enqueueEntryLocked(early.method, parsedParams, early.paramsJson)
+                                } else {
+                                    offlineMutationQueue.add(early)
+                                }
+                            }
                             _pendingOfflineCount.value = offlineMutationQueue.size
                         }
                     }
@@ -1734,8 +2442,8 @@ class EmacsSyncClient(
                 cacheLoaded.complete(Unit)
             }
 
-            if (isConnected() && sessionEstablished && synchronized(queueLock) { offlineMutationQueue.isNotEmpty() }) {
-                flushOfflineMutationQueue()
+            if (isConnected() && synchronized(queueLock) { offlineMutationQueue.isNotEmpty() }) {
+                flushOfflineMutationQueueSuspend()
             }
         }
     }
@@ -1745,17 +2453,35 @@ class EmacsSyncClient(
         if (msg.has("id") && msg.has("result")) {
             val id = msg.getInt("id")
             val result = msg.optJSONObject("result") ?: JSONObject()
+            pendingSentAtMs.remove(id)
             pendingMethods.remove(id)
             pendingErrorCallbacks.remove(id)
             pendingCallbacks.remove(id)?.invoke(result)
         } else if (msg.has("id") && msg.has("error")) {
             val id = msg.getInt("id")
             val errObj = msg.optJSONObject("error")
+            val errCode = errObj?.optInt("code", -32000) ?: -32000
             val errMsg = errObj?.optString("message") ?: "RPC Error"
-            AppLogger.e("EmacsSyncClient", "RPC id $id returned error: $errMsg")
+            AppLogger.e("EmacsSyncClient", "RPC id $id returned error ($errCode): $errMsg")
+            pendingSentAtMs.remove(id)
             pendingCallbacks.remove(id)
-            pendingErrorCallbacks.remove(id)?.invoke(errMsg)
             val failedMethod = pendingMethods.remove(id)
+            pendingErrorCallbacks.remove(id)?.invoke(errCode, errMsg)
+
+            if (errCode == RPC_ERR_UNAUTHENTICATED && failedMethod != "session.hello") {
+                authFailed = true
+                sessionEstablished = false
+                reconnectJob?.cancel()
+                val ws = webSocket
+                webSocket = null
+                connectGeneration.incrementAndGet()
+                _lastErrorMessage.value = "Authentication failed: $errMsg"
+                _connectionState.value = ConnectionState.ERROR
+                failPendingRpcs(errCode, "Authentication failed: $errMsg")
+                runCatching { ws?.close(1008, "Authentication failed") }
+                return
+            }
+
             // Re-fetch the node after a failed mutation to resync the UI; never after a failed read
             // (that would loop on a missing node) or a streaming ink call.
             val isMutation = failedMethod != null && failedMethod.startsWith("node.") &&
@@ -1786,8 +2512,8 @@ class EmacsSyncClient(
                 "presence.update" -> {
                     val params = msg.optJSONObject("params") ?: return
                     val arr = params.optJSONArray("clients") ?: JSONArray()
-                    _presence.value = (0 until arr.length()).map {
-                        val o = arr.getJSONObject(it)
+                    _presence.value = (0 until arr.length()).mapNotNull { idx ->
+                        val o = arr.optJSONObject(idx) ?: return@mapNotNull null
                         PresenceClient(
                             id = o.optString("id"),
                             name = o.optString("name", "client"),
@@ -1803,171 +2529,8 @@ class EmacsSyncClient(
         }
     }
 
-    private fun parseSnapshot(obj: JSONObject): OrgNodeSnapshot {
-        val hdrObj = obj.getJSONObject("header")
-        val propsMap = mutableMapOf<String, String>()
-        hdrObj.optJSONObject("properties")?.let { pObj ->
-            val keys = pObj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                propsMap[k] = pObj.optString(k, "")
-            }
-        }
-
-        val header = OrgNodeHeader(
-            level = hdrObj.optInt("level", 1),
-            todoKeyword = hdrObj.optString("todoKeyword").takeIf { it.isNotEmpty() && it != "null" },
-            todoKeywordsAll = hdrObj.optJSONArray("todoKeywordsAll")?.toStringList() ?: listOf("TODO", "DONE"),
-            priority = hdrObj.optString("priority").takeIf { it.isNotEmpty() && it != "null" },
-            title = hdrObj.optString("title", ""),
-            tags = hdrObj.optJSONArray("tags")?.toStringList() ?: emptyList(),
-            scheduled = hdrObj.optString("scheduled").takeIf { it.isNotEmpty() && it != "null" },
-            deadline = hdrObj.optString("deadline").takeIf { it.isNotEmpty() && it != "null" },
-            checkboxProgress = hdrObj.optString("checkboxProgress").takeIf { it.isNotEmpty() && it != "null" },
-            properties = propsMap,
-            breadcrumbs = hdrObj.optJSONArray("breadcrumbs")?.toStringList() ?: emptyList(),
-            parentNodeId = hdrObj.optString("parentNodeId").takeIf { it.isNotEmpty() && it != "null" },
-            clockedIn = hdrObj.optBoolean("clockedIn", false),
-            clockedMinutes = hdrObj.optInt("clockedMinutes", 0)
-        )
-
-        val blocksArr = obj.optJSONArray("blocks") ?: JSONArray()
-        val blocks = mutableListOf<OrgBlock>()
-        for (i in 0 until blocksArr.length()) {
-            val b = blocksArr.getJSONObject(i)
-            val blockId = b.optString("blockId", "blk-$i")
-            val startLine = b.optInt("startLine", 0)
-            val endLine = b.optInt("endLine", startLine)
-            when (b.optString("type")) {
-                "checklist" -> {
-                    val itemsArr = b.optJSONArray("items") ?: JSONArray()
-                    val items = mutableListOf<ChecklistItem>()
-                    for (j in 0 until itemsArr.length()) {
-                        val itObj = itemsArr.getJSONObject(j)
-                        items.add(
-                            ChecklistItem(
-                                index = itObj.optInt("index", j),
-                                line = itObj.optInt("line", startLine + j),
-                                state = ChecklistState.fromWire(itObj.optString("state")),
-                                text = itObj.optString("text", "")
-                            )
-                        )
-                    }
-                    val resolvedEndLine = b.optInt("endLine", items.lastOrNull()?.line ?: startLine)
-                    blocks.add(OrgBlock.ChecklistBlock(blockId, startLine, resolvedEndLine, items))
-                }
-                "ink_canvas" -> {
-                    val fileName = b.optString("fileName", "sketch.svgz")
-                    val svgzBase64 = b.optString("svgzBase64").takeIf { it.isNotEmpty() && it != "null" }
-                    val blockEtag = b.optString("etag", "").takeIf { it.isNotEmpty() && it != "null" }
-                    if (!pendingInkCommits.containsKey(fileName)) {
-                        if (blockEtag != null) {
-                            knownEtags[fileName] = blockEtag
-                        } else if (svgzBase64 != null) {
-                            val prevB64 = _activeSnapshot.value?.blocks
-                                ?.filterIsInstance<OrgBlock.InkCanvasBlock>()
-                                ?.firstOrNull { it.fileName == fileName }
-                                ?.svgzBase64
-                            if (prevB64 != null && prevB64 != svgzBase64) {
-                                knownEtags.remove(fileName)
-                            }
-                        }
-                    }
-                    blocks.add(
-                        OrgBlock.InkCanvasBlock(
-                            blockId = blockId,
-                            startLine = startLine,
-                            endLine = endLine,
-                            fileName = fileName,
-                            linkText = b.optString("linkText", ""),
-                            width = b.optInt("width", 1200),
-                            height = b.optInt("height", 600),
-                            xRuling = b.optInt("xRuling", 40),
-                            yRuling = b.optInt("yRuling", 40),
-                            svgzBase64 = svgzBase64
-                        )
-                    )
-                }
-                "paragraph" -> {
-                    val txt = b.optString("text", "")
-                    val resolvedEndLine = b.optInt(
-                        "endLine",
-                        startLine + (txt.lines().size - 1).coerceAtLeast(0)
-                    )
-                    blocks.add(
-                        OrgBlock.ParagraphBlock(
-                            blockId = blockId,
-                            startLine = startLine,
-                            endLine = resolvedEndLine,
-                            text = txt
-                        )
-                    )
-                }
-                "code_block" -> {
-                    blocks.add(
-                        OrgBlock.CodeBlock(
-                            blockId = blockId,
-                            startLine = startLine,
-                            endLine = endLine,
-                            language = b.optString("language", "text"),
-                            code = b.optString("code", ""),
-                            results = b.optString("results").takeIf { it.isNotEmpty() && it != "null" }
-                        )
-                    )
-                }
-                "table" -> {
-                    val rowsArr = b.optJSONArray("rows") ?: JSONArray()
-                    val rows = mutableListOf<List<String>>()
-                    for (r in 0 until rowsArr.length()) {
-                        val rowArr = rowsArr.optJSONArray(r) ?: continue
-                        rows.add(rowArr.toStringList())
-                    }
-                    blocks.add(
-                        OrgBlock.TableBlock(
-                            blockId = blockId,
-                            startLine = startLine,
-                            endLine = endLine,
-                            rows = rows
-                        )
-                    )
-                }
-            }
-        }
-
-        val subArr = obj.optJSONArray("subheadings") ?: JSONArray()
-        val subheadings = mutableListOf<OrgSubheadingItem>()
-        for (i in 0 until subArr.length()) {
-            val sObj = subArr.getJSONObject(i)
-            val nid = sObj.optString("nodeId", "")
-            if (nid.isNotEmpty()) {
-                subheadings.add(
-                    OrgSubheadingItem(
-                        nodeId = nid,
-                        level = sObj.optInt("level", 2),
-                        todoKeyword = sObj.optString("todoKeyword").takeIf { it.isNotEmpty() && it != "null" },
-                        priority = sObj.optString("priority").takeIf { it.isNotEmpty() && it != "null" },
-                        title = sObj.optString("title", "Untitled"),
-                        tags = sObj.optJSONArray("tags")?.toStringList() ?: emptyList(),
-                        sketchCount = sObj.optInt("sketchCount", 0)
-                    )
-                )
-            }
-        }
-
-        return OrgNodeSnapshot(
-            nodeId = obj.optString("nodeId", ""),
-            etag = obj.optString("etag", ""),
-            filePath = obj.optString("filePath", ""),
-            header = header,
-            blocks = blocks,
-            subheadings = subheadings
-        )
-    }
-
-    private fun JSONArray.toStringList(): List<String> =
-        (0 until length()).map { optString(it) }
-
     init {
+        appContext?.let { AppLogger.load(it) }
         loadCachedStateFromDisk()
     }
 }

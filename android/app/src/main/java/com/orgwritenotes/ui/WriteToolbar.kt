@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orgwritenotes.ink.OnyxEInkBridge
 import com.orgwritenotes.ink.StylusToolMode
+import com.orgwritenotes.ink.WriteCanvasBlockView
 import com.orgwritenotes.ink.WriteNativeBridge
 import com.orgwritenotes.ink.WritePageSetupState
 import com.orgwritenotes.ink.WritePenTip
@@ -107,6 +108,9 @@ fun WriteSharedToolbarChrome(
     isDarkCanvasTheme: Boolean = false,
     onToggleDarkCanvasTheme: (() -> Unit)? = null,
     connectionState: com.orgwritenotes.sync.ConnectionState? = null,
+    activeCanvasView: WriteCanvasBlockView? = null,
+    customPensOverride: List<SavedWritePenPreset>? = null,
+    onUpdateCustomPens: ((List<SavedWritePenPreset>) -> Unit)? = null,
     onUserInteracted: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -125,7 +129,9 @@ fun WriteSharedToolbarChrome(
     var showEraseMenu by remember { mutableStateOf(false) }
     var showSelectMenu by remember { mutableStateOf(false) }
     var showInsertSpaceMenu by remember { mutableStateOf(false) }
-    var customPens by remember { mutableStateOf(WritePenPresetStorage.loadCustomPens(context)) }
+    var localCustomPens by remember { mutableStateOf(WritePenPresetStorage.loadCustomPens(context)) }
+    val customPens = customPensOverride ?: localCustomPens
+    val canPaste = activeCanvasView?.hasClipboardStrokes() == true || StrokeClipboard.hasStrokes
 
     Column(
         modifier = Modifier
@@ -464,7 +470,7 @@ fun WriteSharedToolbarChrome(
                     if (onPasteClipboard != null) {
                         DropdownMenuItem(
                             text = { Text("Paste Clipboard Strokes") },
-                            enabled = StrokeClipboard.hasStrokes,
+                            enabled = canPaste,
                             onClick = {
                                 onUserInteracted()
                                 onPasteClipboard()
@@ -475,11 +481,11 @@ fun WriteSharedToolbarChrome(
                 }
             }
 
-            // One-tap Paste whenever strokes were copied in any sketch (also offered in the Select menu).
-            if (onPasteClipboard != null && StrokeClipboard.hasStrokes) {
+            // One-tap Paste whenever strokes or clipboard image were copied (also offered in the Select menu).
+            if (onPasteClipboard != null && canPaste) {
                 WriteMainToolButton(
                     icon = WriteIconAsset.DUPLICATE,
-                    label = "Paste (${StrokeClipboard.strokeCount})",
+                    label = if (StrokeClipboard.hasStrokes) "Paste (${StrokeClipboard.strokeCount})" else "Paste",
                     selected = false,
                     showLabel = true,
                     onClick = {
@@ -755,11 +761,14 @@ fun WriteSharedToolbarChrome(
                         .padding(horizontal = 8.dp, vertical = 6.dp)
                 )
                 DropdownMenu(expanded = showLayoutMenu, onDismissRequest = { showLayoutMenu = false }) {
-                    listOf(
-                        ToolbarDock.TOP to "Dock at top",
-                        ToolbarDock.BOTTOM to "Dock at bottom",
-                        ToolbarDock.FLOATING to "Floating palette (full-screen editor)"
-                    ).forEach { (dock, label) ->
+                    val dockOptions = buildList {
+                        add(ToolbarDock.TOP to "Dock at top")
+                        add(ToolbarDock.BOTTOM to "Dock at bottom")
+                        if (isZoomedFullScreen) {
+                            add(ToolbarDock.FLOATING to "Floating palette (full-screen editor)")
+                        }
+                    }
+                    dockOptions.forEach { (dock, label) ->
                         DropdownMenuItem(
                             text = { Text((if (UiPrefs.toolbarDock == dock) "✓ " else "    ") + label) },
                             onClick = {
@@ -928,8 +937,12 @@ fun WriteSharedToolbarChrome(
                                     onUserInteracted()
                                     val customIdx = idx - WRITE_SAVED_PENS.size
                                     val updated = customPens.filterIndexed { i, _ -> i != customIdx }
-                                    customPens = updated
-                                    WritePenPresetStorage.saveCustomPens(context, updated)
+                                    if (onUpdateCustomPens != null) {
+                                        onUpdateCustomPens(updated)
+                                    } else {
+                                        localCustomPens = updated
+                                        WritePenPresetStorage.saveCustomPens(context, updated)
+                                    }
                                 }
                             )
                         }
@@ -956,8 +969,12 @@ fun WriteSharedToolbarChrome(
                                 tip = selectedPenTip,
                                 isHighlighter = activeMode == StylusToolMode.HIGHLIGHTER
                             )
-                            customPens = updated
-                            WritePenPresetStorage.saveCustomPens(context, updated)
+                            if (onUpdateCustomPens != null) {
+                                onUpdateCustomPens(updated)
+                            } else {
+                                localCustomPens = updated
+                                WritePenPresetStorage.saveCustomPens(context, updated)
+                            }
                         }
                         .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
@@ -1298,9 +1315,11 @@ fun WriteSelectionPopupBar(
     onApplyStyle: () -> Unit,
     onDelete: () -> Unit,
     onClearSelection: () -> Unit,
+    activeCanvasView: WriteCanvasBlockView? = null,
     modifier: Modifier = Modifier
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
+    val canPaste = activeCanvasView?.hasClipboardStrokes() == true || StrokeClipboard.hasStrokes
     val barBg = if (isEInk) Color.White else Color(0xEE1E293B)
     val barBorder = if (isEInk) Color.Black else Color(0xFF38BDF8)
     val pillBg = if (isEInk) Color.White else Color(0xFF334155)
@@ -1345,7 +1364,7 @@ fun WriteSelectionPopupBar(
         if (onCut != null) {
             SelectionActionPill("Cut", onClick = onCut)
         }
-        if (onPaste != null && StrokeClipboard.hasStrokes) {
+        if (onPaste != null && canPaste) {
             SelectionActionPill("Paste", onClick = onPaste)
         }
 

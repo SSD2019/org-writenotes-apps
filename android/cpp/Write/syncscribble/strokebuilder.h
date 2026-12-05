@@ -9,8 +9,8 @@
 struct StrokePoint : public Point
 {
   Dim pr;
-  Dim tiltX;
-  Dim tiltY;
+  Dim tiltX;  // canonical unit: radians in [-pi/2, pi/2] (defensively converts if > 1.6 as degrees)
+  Dim tiltY;  // canonical unit: radians in [-pi/2, pi/2] (defensively converts if > 1.6 as degrees)
   Timestamp t;
   //Dim velocity;
   StrokePoint(Dim _x = 0, Dim _y = 0, Dim _p = 1.0, Dim _tiltX = 0, Dim _tiltY = 0, Timestamp _t = 0)

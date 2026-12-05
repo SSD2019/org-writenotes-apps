@@ -28,6 +28,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.orgwritenotes.sync.AppLogger.load(applicationContext)
         syncClient = EmacsSyncClient(lifecycleScope, applicationContext)
         com.orgwritenotes.ink.StrokeTuning.load(applicationContext)
 
@@ -72,6 +73,13 @@ class MainActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (com.orgwritenotes.ui.TabletKeyDispatcher.handler?.invoke(event) == true) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (OnyxEInkBridge.isEInkDevice) {
+            choreographerWatchdog.onTouchEvent(ev)
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onNewIntent(intent: Intent) {

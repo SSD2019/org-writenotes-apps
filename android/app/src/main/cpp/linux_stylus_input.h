@@ -41,6 +41,7 @@ struct LinuxStylusSample {
 
 struct LinuxStylusSnapshot {
     int toolType = LINUX_TOOL_TYPE_MOUSE;
+    bool inProximity = false;
     float pressure = 0.0f;
     float tiltRad = 0.0f;
     float tiltX = 0.0f;

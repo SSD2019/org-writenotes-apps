@@ -49,6 +49,8 @@ import com.orgwritenotes.ink.OnyxEInkBridge
 import com.orgwritenotes.ink.StrokeTuning
 import com.orgwritenotes.ink.SvgLayers
 import com.orgwritenotes.ink.WriteCanvasBlockView
+import com.orgwritenotes.ink.WritePageSetupState
+import com.orgwritenotes.ink.WriteTemplateStyle
 import com.orgwritenotes.sync.EmacsSyncClient
 import java.io.ByteArrayInputStream
 import java.util.zip.GZIPInputStream
@@ -260,11 +262,26 @@ private fun ExtrasChip(label: String, description: String, onClick: () -> Unit) 
 
 @Composable
 private fun TuningDialog(context: Context, onDismiss: () -> Unit) {
-    var gamma by remember { mutableStateOf(StrokeTuning.pressureGamma) }
-    var smoothing by remember { mutableStateOf(StrokeTuning.smoothing) }
-    var tilt by remember { mutableStateOf(StrokeTuning.tiltEnabled) }
+    val origGamma = remember { StrokeTuning.pressureGamma }
+    val origSmoothing = remember { StrokeTuning.smoothing }
+    val origTilt = remember { StrokeTuning.tiltEnabled }
+    val origFontMult = remember { UiPrefs.fontMultiplier }
+
+    var gamma by remember { mutableStateOf(origGamma) }
+    var smoothing by remember { mutableStateOf(origSmoothing) }
+    var tilt by remember { mutableStateOf(origTilt) }
+
+    val cancelAndRestore = {
+        StrokeTuning.pressureGamma = origGamma
+        StrokeTuning.smoothing = origSmoothing
+        StrokeTuning.tiltEnabled = origTilt
+        StrokeTuning.save(context)
+        UiPrefs.set(context, origFontMult)
+        onDismiss()
+    }
+
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = cancelAndRestore,
         title = { Text("Pen tuning") },
         text = {
             Column {
@@ -299,10 +316,14 @@ private fun TuningDialog(context: Context, onDismiss: () -> Unit) {
             TextButton(onClick = { StrokeTuning.save(context); onDismiss() }) { Text("Save") }
         },
         dismissButton = {
-            TextButton(onClick = {
-                gamma = 1f; smoothing = 0f; tilt = true
-                StrokeTuning.pressureGamma = 1f; StrokeTuning.smoothing = 0f; StrokeTuning.tiltEnabled = true
-            }) { Text("Reset") }
+            Row {
+                TextButton(onClick = {
+                    gamma = 1f; smoothing = 0f; tilt = true
+                    StrokeTuning.pressureGamma = 1f; StrokeTuning.smoothing = 0f; StrokeTuning.tiltEnabled = true
+                    StrokeTuning.save(context)
+                }) { Text("Reset") }
+                TextButton(onClick = cancelAndRestore) { Text("Cancel") }
+            }
         }
     )
 }
@@ -370,6 +391,11 @@ private fun LayersDialog(
     val scope = rememberCoroutineScope()
     var highlightsVisible by remember(fileName) { mutableStateOf(true) }
     var opacity by remember(fileName) { mutableStateOf(1f) }
+    var pageSetup by remember(canvas, fileName) {
+        mutableStateOf(canvas?.queryPageSetupState() ?: WritePageSetupState())
+    }
+    val hasCustomTemplate = pageSetup.hasCustomTemplateNodes ||
+        pageSetup.rulingStyle == WriteTemplateStyle.CUSTOM_DESIGNER.nativeCode
 
     // Query initial highlight visibility off the main thread when opening the dialog.
     LaunchedEffect(canvas, fileName) {
@@ -420,12 +446,29 @@ private fun LayersDialog(
                 Text("Template", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(onClick = {
-                        if (canvas?.lockCurrentDrawingAsTemplate() == true) toast(context, "Ink locked as template")
+                        if (canvas?.lockCurrentDrawingAsTemplate() == true) {
+                            pageSetup = canvas.queryPageSetupState()
+                            toast(context, "Ink locked as template")
+                        }
                     }) { Text("Lock ink") }
-                    TextButton(onClick = {
-                        if (canvas?.unlockTemplateBackgroundToEdit() == true) toast(context, "Template unlocked")
-                    }) { Text("Unlock") }
-                    TextButton(onClick = { canvas?.clearCustomTemplateBackground() }) { Text("Clear") }
+                    TextButton(
+                        enabled = hasCustomTemplate,
+                        onClick = {
+                            if (canvas?.unlockTemplateBackgroundToEdit() == true) {
+                                pageSetup = canvas.queryPageSetupState()
+                                toast(context, "Template unlocked")
+                            }
+                        }
+                    ) { Text("Unlock") }
+                    TextButton(
+                        enabled = hasCustomTemplate,
+                        onClick = {
+                            if (canvas?.clearCustomTemplateBackground() == true) {
+                                pageSetup = canvas.queryPageSetupState()
+                                toast(context, "Custom template cleared")
+                            }
+                        }
+                    ) { Text("Clear") }
                 }
                 Text("Template image opacity", fontSize = 12.sp)
                 Slider(
@@ -527,6 +570,27 @@ private fun AudioDialog(fileName: String, onDismiss: () -> Unit) {
                                 s.nextStroke(AudioSketchRecorder.positionMs())?.let { AudioSketchRecorder.seekTo(it) }
                             }) { Text("⏭") }
                         }
+                        TextButton(
+                            onClick = {
+                                if (playing == s) {
+                                    AudioSketchRecorder.stopPlayback()
+                                    playing = null
+                                }
+                                val appContext = context.applicationContext
+                                scope.launch {
+                                    val deleted = withContext(Dispatchers.IO) {
+                                        AudioSketchRecorder.deleteSession(appContext, s)
+                                    }
+                                    if (deleted) {
+                                        sessions = withContext(Dispatchers.IO) {
+                                            AudioSketchRecorder.sessions(appContext, fileName)
+                                        }
+                                        toast(context, "Deleted audio take")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.semantics { contentDescription = "Delete take ${i + 1}" }
+                        ) { Text("🗑") }
                     }
                 }
             }

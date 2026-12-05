@@ -1,5 +1,8 @@
 package com.orgwritenotes.ui
 
+import android.graphics.Bitmap
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,20 +16,62 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orgwritenotes.ink.OnyxEInkBridge
+import com.orgwritenotes.ink.WriteNativeBridge
 import com.orgwritenotes.model.*
 import com.orgwritenotes.sync.ConnectionState
+import com.orgwritenotes.sync.EmacsSyncClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 // Left sidebar: connection pill, History/Outline/Agenda/Search/Gallery tabs and node rows.
+
+private val galleryThumbnailLock = Any()
+private val galleryThumbnailCache = object : LinkedHashMap<String, ImageBitmap>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean = size > 32
+}
+
+private fun renderGalleryThumbnail(base64: String, maxWidth: Int = 480): ImageBitmap? {
+    if (!WriteNativeBridge.isNativeLoaded || base64.isBlank()) return null
+    val bytes = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull() ?: return null
+    val handle = WriteNativeBridge.nativeCreateSession(1200, 600, 0, 40)
+    if (handle == 0L) return null
+    try {
+        if (!WriteNativeBridge.nativeLoadSvgz(handle, bytes)) return null
+        val info = IntArray(10)
+        WriteNativeBridge.nativeGetPageInfo(handle, info)
+        val w = info[0].coerceAtLeast(1)
+        val h = info[1].coerceAtLeast(1)
+        val outW = minOf(maxWidth, w).coerceAtLeast(1)
+        val outH = (h.toLong() * outW / w).toInt().coerceIn(1, (2_000_000 / outW).coerceAtLeast(1))
+        val bmp = try {
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
+        if (!WriteNativeBridge.nativeRenderToBitmap(handle, bmp)) return null
+        return bmp.asImageBitmap()
+    } finally {
+        WriteNativeBridge.nativeDestroySession(handle)
+    }
+}
 
 @Composable
 internal fun RecentNodesSidebarContent(
     connectionState: ConnectionState,
     pendingOfflineCount: Int,
+    conflictCount: Int = 0,
+    syncClient: EmacsSyncClient? = null,
     onOpenPairing: () -> Unit,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
@@ -62,6 +107,7 @@ internal fun RecentNodesSidebarContent(
                 ConnectionStatusPill(
                     state = connectionState,
                     pendingOfflineCount = pendingOfflineCount,
+                    conflictCount = conflictCount,
                     onClick = onOpenPairing
                 )
             }
@@ -108,10 +154,9 @@ internal fun RecentNodesSidebarContent(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        val conflicts = syncConflictCount.intValue
-        if (conflicts > 0) {
+        if (conflictCount > 0) {
             Text(
-                text = "⚠ $conflicts sketch conflict${if (conflicts > 1) "s" else ""} · Review",
+                text = "⚠ $conflictCount sketch conflict${if (conflictCount > 1) "s" else ""} · Review",
                 color = if (isEInk) Color.White else Color(0xFF1E293B),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
@@ -202,6 +247,16 @@ internal fun RecentNodesSidebarContent(
 
         Spacer(modifier = Modifier.height(12.dp))
 
+        val filteredGallery = remember(galleryItems, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) galleryItems
+            else galleryItems.filter {
+                it.fileName.contains(q, ignoreCase = true) ||
+                    it.nodeTitle.contains(q, ignoreCase = true) ||
+                    it.ocrText.contains(q, ignoreCase = true)
+            }
+        }
+
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -212,7 +267,7 @@ internal fun RecentNodesSidebarContent(
                     1 -> "BUFFER OUTLINE (${filteredSummaries.size})"
                     2 -> "AGENDA / TODAY (${filteredSummaries.size})"
                     3 -> "SEARCH RESULTS (${filteredSummaries.size})"
-                    4 -> "SKETCH GALLERY (${galleryItems.size})"
+                    4 -> "SKETCH GALLERY (${filteredGallery.size})"
                     else -> "PUSHED HISTORY (${filteredSummaries.size})"
                 },
                 fontSize = 11.sp,
@@ -253,15 +308,6 @@ internal fun RecentNodesSidebarContent(
         Spacer(modifier = Modifier.height(8.dp))
 
         if (activeTab == 4) {
-            val filteredGallery = remember(galleryItems, searchQuery) {
-                val q = searchQuery.trim()
-                if (q.isEmpty()) galleryItems
-                else galleryItems.filter {
-                    it.fileName.contains(q, ignoreCase = true) ||
-                        it.nodeTitle.contains(q, ignoreCase = true) ||
-                        it.ocrText.contains(q, ignoreCase = true)
-                }
-            }
             if (filteredGallery.isEmpty()) {
                 Text(
                     text = "No .svgz sketches found in buffer.",
@@ -275,7 +321,11 @@ internal fun RecentNodesSidebarContent(
                     modifier = Modifier.weight(1f)
                 ) {
                     items(filteredGallery, key = { "${it.nodeId}:${it.fileName}" }) { item ->
-                        GalleryItemCard(item = item, onClick = { onSelectGalleryItem(item) })
+                        GalleryItemCard(
+                            item = item,
+                            syncClient = syncClient,
+                            onClick = { onSelectGalleryItem(item) }
+                        )
                     }
                 }
             }
@@ -317,9 +367,45 @@ internal fun RecentNodesSidebarContent(
 @Composable
 internal fun GalleryItemCard(
     item: OrgGalleryItem,
+    syncClient: EmacsSyncClient? = null,
     onClick: () -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
+    val cacheKey = "${item.nodeId.orEmpty()}:${item.fileName}:${item.modifiedTime}"
+    var thumbnail by remember(cacheKey) {
+        mutableStateOf(
+            synchronized(galleryThumbnailLock) { galleryThumbnailCache[cacheKey] }
+        )
+    }
+
+    LaunchedEffect(cacheKey, item.svgzBase64, syncClient) {
+        if (thumbnail != null) return@LaunchedEffect
+        val b64 = if (!item.svgzBase64.isNullOrBlank()) {
+            item.svgzBase64
+        } else if (syncClient != null && !item.nodeId.isNullOrBlank()) {
+            withTimeoutOrNull(8_000L) {
+                suspendCancellableCoroutine { cont ->
+                    syncClient.fetchSketchSvgz(item.nodeId, item.fileName) { fetched ->
+                        if (cont.isActive) cont.resume(fetched)
+                    }
+                }
+            }
+        } else {
+            null
+        }
+        if (!b64.isNullOrBlank()) {
+            val rendered = withContext(Dispatchers.Default) {
+                renderGalleryThumbnail(b64, maxWidth = 480)
+            }
+            if (rendered != null) {
+                synchronized(galleryThumbnailLock) {
+                    galleryThumbnailCache[cacheKey] = rendered
+                }
+                thumbnail = rendered
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -329,6 +415,26 @@ internal fun GalleryItemCard(
             .clickable { onClick() }
             .padding(10.dp)
     ) {
+        val thumb = thumbnail
+        if (thumb != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 64.dp, max = 128.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFFFFFDF8))
+                    .border(0.5.dp, if (isEInk) Color.Black else Color(0xFF475569), RoundedCornerShape(6.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    bitmap = thumb,
+                    contentDescription = "Preview of ${item.fileName}",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -370,19 +476,16 @@ internal fun GalleryItemCard(
     }
 }
 
-/** A7: number of sketches whose last commit conflicted with a newer copy on the Emacs side. */
-internal val syncConflictCount = mutableIntStateOf(0)
-
 @Composable
 internal fun ConnectionStatusPill(
     state: ConnectionState,
     pendingOfflineCount: Int,
+    conflictCount: Int = 0,
     onClick: () -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
-    val conflicts = syncConflictCount.intValue
     val queueSuffix = (if (pendingOfflineCount > 0) " • $pendingOfflineCount queued" else "") +
-        (if (conflicts > 0) " • ⚠ $conflicts conflict${if (conflicts > 1) "s" else ""}" else "")
+        (if (conflictCount > 0) " • ⚠ $conflictCount conflict${if (conflictCount > 1) "s" else ""}" else "")
     val label = when (state) {
         ConnectionState.CONNECTED_ADB -> "Connected • ADB USB$queueSuffix"
         ConnectionState.CONNECTED_NETWORK -> "Connected • LAN / Tailscale$queueSuffix"

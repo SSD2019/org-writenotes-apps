@@ -29,7 +29,7 @@ void testGoldenProtocolFixture(const std::string& fixturePath) {
     ASSERT_TRUE(golden.protocolVersion == 2, "Expected protocolVersion == 2");
     ASSERT_TRUE(golden.handshakeMethod == "session.hello", "Expected session.hello method");
     ASSERT_TRUE(golden.token == "tok-12345", "Expected tok-12345");
-    ASSERT_TRUE(golden.inkCommit.nodeId == "file:test.org::id:abc-123", "Expected golden nodeId");
+    ASSERT_TRUE(golden.inkCommit.nodeId == "file:/tmp/test.org::id:abc-123", "Expected golden nodeId");
     ASSERT_TRUE(golden.inkCommit.fileName == "diagram.svgz", "Expected diagram.svgz");
     ASSERT_TRUE(golden.inkCommit.width == 1200 && golden.inkCommit.height == 600, "Expected 1200x600");
     ASSERT_TRUE(golden.inkCommit.baseEtag == "sha1-prev-hash", "Expected sha1-prev-hash");
@@ -432,6 +432,83 @@ void testConnectionStatusIcon() {
     std::printf("  [PASS] testConnectionStatusIcon\n");
 }
 
+void testEngineFreeEraseUndoTemplatesAndTilt() {
+    int64_t s = wn_session_create(800, 600, 40, 40);
+    ASSERT_TRUE(s > 0, "wn_session_create failed");
+
+    // 1. Procedural template must NOT unlock into user strokes
+    int dims4[4] = {0};
+    wn_session_set_page_setup(s, 800, 600, 40, 40, 0, static_cast<int>(0xFFFFFFFF), static_cast<int>(0xFF888888), 1, dims4);
+    ASSERT_TRUE(!wn_session_unlock_template_to_content(s), "Procedural dotted template must not unlock as user strokes");
+    ASSERT_TRUE(wn_session_stroke_count(s) == 0, "Expected 0 strokes after rejected procedural template unlock");
+
+    // 2. Draw a horizontal stroke and split it in the middle via free-segment eraser, then Undo!
+    wn_session_set_pen(s, static_cast<int>(0xFF000000), 3.0f, true, 1, false, false, 0.0f);
+    wn_session_begin_stroke(s, 100.0f, 200.0f, 0.7f, 0.4f, 0.0f, 1.0);
+    for (int i = 1; i <= 10; ++i) {
+        wn_session_move_stroke(s, 100.0f + i * 40.0f, 200.0f, 0.7f, 0.4f, 0.0f, 1.0 + i * 5.0);
+    }
+    int dims6[6] = {0};
+    wn_session_end_stroke(s, dims6);
+    ASSERT_TRUE(wn_session_stroke_count(s) == 1, "Expected 1 stroke before free-segment erase");
+
+    float dirty4[4] = {0};
+    wn_session_begin_undo_group(s);
+    bool erased = wn_session_erase_free_segment(s, 300.0f, 160.0f, 300.0f, 240.0f, 18.0f, dirty4);
+    wn_session_end_undo_group(s);
+    ASSERT_TRUE(erased, "Expected free-segment eraser to hit horizontal stroke");
+    int dims2[2] = {0};
+    ASSERT_TRUE(wn_session_undo(s, dims2), "Undo after free-segment erase should succeed");
+    ASSERT_TRUE(wn_session_stroke_count(s) == 1, "Expected 1 restored stroke after Undo");
+
+    // Verify restored stroke actually renders ink pixels (not an emptied d="" path!)
+    std::vector<uint8_t> tile(256 * 256 * 4, 0xFF);
+    ASSERT_TRUE(wn_session_render_tile_scaled_rgba(s, tile.data(), 256, 256, 150.0f, 100.0f, 1.0f),
+        "wn_session_render_tile_scaled_rgba failed");
+    int darkPixels = 0;
+    for (size_t i = 0; i < tile.size(); i += 4) {
+        if (tile[i] < 128 && tile[i + 1] < 128 && tile[i + 2] < 128) ++darkPixels;
+    }
+    ASSERT_TRUE(darkPixels > 20, "Restored stroke after free-erase undo must render visible dark ink pixels");
+
+    // 3. Reload .svgz and verify new strokes do not collide with s_1, and etags + jsonEscape work
+    std::vector<uint8_t> svgz(256 * 1024);
+    int len = wn_session_export_svgz(s, svgz.data(), static_cast<int>(svgz.size()));
+    ASSERT_TRUE(len > 32, "Export failed");
+    svgz.resize(static_cast<size_t>(len));
+
+    int64_t sReload = wn_session_create(800, 600, 40, 40);
+    ASSERT_TRUE(wn_session_load_svgz(sReload, svgz.data(), len), "Reload failed");
+    wn_session_set_pen(sReload, static_cast<int>(0x55FFEB3B), 14.0f, false, 0, false, false, 0.0f);
+    wn_session_begin_stroke(sReload, 120.0f, 300.0f, 0.5f, 0.0f, 0.0f, 50.0);
+    wn_session_move_stroke(sReload, 400.0f, 300.0f, 0.5f, 0.0f, 0.0f, 60.0);
+    wn_session_end_stroke(sReload, dims6);
+    ASSERT_TRUE(wn_session_stroke_count(sReload) == 2, "Expected 2 strokes after drawing on reloaded sketch");
+
+    // 4. Verify ROT_90 tilt rotation and persistent knownEtags
+    ScribeInputManager input(1860, 2480);
+    input.setRotation(ScreenRotation::ROT_90);
+    std::vector<ScribeInputEvent> evs;
+    input.processRawSample(ScribeToolType::PEN, ScribeEventAction::DOWN, true, 500, 500, {0, 1000}, {0, 1000}, 0.6f, 30.0f, 0.0f, false, 100.0, evs);
+    ASSERT_TRUE(!evs.empty() && std::abs(evs[0].tiltX) < 0.01f && evs[0].tiltY < -0.4f, "ROT_90 should rotate Wacom tilt axes");
+
+    std::string escaped = jsonEscape(std::string("a\x01z", 3));
+    ASSERT_TRUE(escaped == "a\\u0001z", "jsonEscape must escape control chars < 0x20");
+
+    {
+        WriteNotesSyncClient c1("/tmp/org_writenotes_kindle_etag_persist");
+        c1.setKnownEtagForFile("note.svgz", "etag-v9");
+    }
+    {
+        WriteNotesSyncClient c2("/tmp/org_writenotes_kindle_etag_persist");
+        ASSERT_TRUE(c2.knownEtagForFile("note.svgz") == "etag-v9", "knownEtags must persist across restarts");
+    }
+
+    wn_session_destroy(s);
+    wn_session_destroy(sReload);
+    std::printf("  [PASS] testEngineFreeEraseUndoTemplatesAndTilt\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -448,6 +525,7 @@ int main(int argc, char** argv) {
     testServerSnapshotSyncAndUniformCanvasScaling();
     testCollapsibleToolbarSelectionAndTier1Features();
     testConnectionStatusIcon();
+    testEngineFreeEraseUndoTemplatesAndTilt();
     std::printf("All Kindle Scribe tests passed!\n");
     return 0;
 }

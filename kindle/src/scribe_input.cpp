@@ -274,6 +274,25 @@ bool ScribeInputManager::processRawSample(
     float screenY = 0.0f;
     mapSensorToScreen(rawX, rawY, xRange, yRange, &screenX, &screenY);
 
+    float rotTiltX = tiltXDeg;
+    float rotTiltY = tiltYDeg;
+    switch (m_rotation) {
+        case ScreenRotation::ROT_0:
+            break;
+        case ScreenRotation::ROT_90:
+            rotTiltX = tiltYDeg;
+            rotTiltY = -tiltXDeg;
+            break;
+        case ScreenRotation::ROT_180:
+            rotTiltX = -tiltXDeg;
+            rotTiltY = -tiltYDeg;
+            break;
+        case ScreenRotation::ROT_270:
+            rotTiltX = -tiltYDeg;
+            rotTiltY = tiltXDeg;
+            break;
+    }
+
     ScribeInputEvent ev;
     ev.tool         = tool;
     ev.action       = action;
@@ -282,8 +301,8 @@ bool ScribeInputManager::processRawSample(
     ev.pressure     = (action == ScribeEventAction::UP || action == ScribeEventAction::HOVER)
         ? 0.0f
         : std::clamp(normalizedPressure, 0.0f, 1.0f);
-    ev.tiltX        = tiltXDeg * kDegToRad;
-    ev.tiltY        = tiltYDeg * kDegToRad;
+    ev.tiltX        = rotTiltX * kDegToRad;
+    ev.tiltY        = rotTiltY * kDegToRad;
     ev.barrelButton = barrelButton;
     ev.timestampMs  = timestampMs;
 

@@ -6,14 +6,19 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
+import android.view.MotionEvent
 import android.view.View
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Detects a wedged main-thread Choreographer: the main looper still runs, but a frame callback
  * is never delivered (a lost vsync). While wedged, batched stylus MOVE events are never consumed
  * and Android reports "not responding". On Boox E-Ink devices this has been observed with the
- * app fully idle. When detected, clears Choreographer's scheduled flag and re-posts a frame
- * callback so the next vsync is requested again.
+ * app fully idle or during rapid stylus input.
+ *
+ * Armed ONLY during active touch/stylus gestures plus a 1.5s settle window after
+ * `ACTION_UP`/`ACTION_CANCEL` (never polling at 25Hz while idle), and inspects `ViewRootImpl`
+ * reflection fields exclusively on the main thread.
  */
 class ChoreographerWatchdog {
     private val main = Handler(Looper.getMainLooper())
@@ -22,20 +27,32 @@ class ChoreographerWatchdog {
     @Volatile private var choreographer: Choreographer? = null
 
     @Volatile private var running = false
+    @Volatile private var touchActive = false
+    @Volatile private var settleUntilUptimeMs = 0L
+    private val ticksScheduled = AtomicBoolean(false)
+    private val mainProbeInFlight = AtomicBoolean(false)
+
     @Volatile private var lastMainMs = 0L
     @Volatile private var lastAckMs = 0L
     @Volatile private var lastRecoveryMs = 0L
 
-    @Volatile private var rootView: View? = null
-    @Volatile private var viewRoot: Any? = null
-    @Volatile private var batchedFlag: java.lang.reflect.Field? = null
-    @Volatile private var doConsume: java.lang.reflect.Method? = null
-    @Volatile private var batchStuckSinceMs = 0L
+    // Accessed exclusively on the main thread:
+    private var rootView: View? = null
+    private var viewRoot: Any? = null
+    private var getRootMethod: java.lang.reflect.Method? = null
+    private var batchedFlag: java.lang.reflect.Field? = null
+    private var doConsume: java.lang.reflect.Method? = null
+    private var pendingCountField: java.lang.reflect.Field? = null
+    private var processScheduledField: java.lang.reflect.Field? = null
+    private var doProcess: java.lang.reflect.Method? = null
+    private var batchStuckSinceMs = 0L
+    private var pendingSinceMs = 0L
 
     /** Call on the main thread. [decor] is the activity's decor view, used to find its ViewRootImpl. */
     fun start(decor: View) {
         if (running) return
         running = true
+        activeInstance = this
         rootView = decor
         choreographer = Choreographer.getInstance()
         val now = SystemClock.uptimeMillis()
@@ -43,14 +60,22 @@ class ChoreographerWatchdog {
         lastAckMs = now
         val t = HandlerThread("choreo-watchdog").also { it.start() }
         thread = t
-        worker = Handler(t.looper).also {
-            it.post(tick)
-            it.post(fastTick)
-        }
+        worker = Handler(t.looper)
+        resolveViewRootOnMain()
+        // Arm for an initial 1.5s settle check on resume in case Choreographer wedged while paused,
+        // then go completely idle until touch/stylus activity arrives.
+        armWindow(gestureActive = false)
     }
 
     fun stop() {
         running = false
+        touchActive = false
+        settleUntilUptimeMs = 0L
+        ticksScheduled.set(false)
+        mainProbeInFlight.set(false)
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         main.removeCallbacksAndMessages(null)
         worker?.removeCallbacksAndMessages(null)
         thread?.quitSafely()
@@ -59,16 +84,44 @@ class ChoreographerWatchdog {
         rootView = null
         viewRoot = null
         choreographer = null
+        batchStuckSinceMs = 0L
+        pendingSinceMs = 0L
     }
 
-    private var getRootMethod: java.lang.reflect.Method? = null
-    @Volatile private var pendingCountField: java.lang.reflect.Field? = null
-    @Volatile private var processScheduledField: java.lang.reflect.Field? = null
-    @Volatile private var doProcess: java.lang.reflect.Method? = null
-    @Volatile private var pendingSinceMs = 0L
+    /** Called from `MainActivity.dispatchTouchEvent` so ticks run only during active gestures + settle window. */
+    fun onTouchEvent(event: MotionEvent) {
+        if (!running) return
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_MOVE -> armWindow(gestureActive = true)
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> armWindow(gestureActive = false)
+        }
+    }
 
-    /** Resolves the current ViewRootImpl and its input-queue state via reflection (main thread only). */
-    private fun resolveViewRoot() {
+    fun armWindow(gestureActive: Boolean) {
+        if (!running) return
+        touchActive = gestureActive
+        settleUntilUptimeMs = SystemClock.uptimeMillis() + SETTLE_WINDOW_MS
+        if (ticksScheduled.compareAndSet(false, true)) {
+            val w = worker
+            if (w != null) {
+                w.post(fastTick)
+                w.post(tick)
+            } else {
+                ticksScheduled.set(false)
+            }
+        }
+    }
+
+    private fun isArmedNow(): Boolean {
+        if (!running) return false
+        return touchActive || SystemClock.uptimeMillis() < settleUntilUptimeMs
+    }
+
+    /** Resolves the current ViewRootImpl and its input-queue state via reflection (main thread ONLY). */
+    private fun resolveViewRootOnMain() {
         try {
             val decor = rootView ?: return
             if (getRootMethod == null) {
@@ -91,8 +144,17 @@ class ChoreographerWatchdog {
         }
     }
 
-    /** Input events queued inside ViewRootImpl but never processed: process them by hand. */
-    private fun checkPendingInput() {
+    /** Runs exclusively on the main thread: checks queued/batched ViewRootImpl input state safely. */
+    private val mainInputProbeRunnable = Runnable {
+        mainProbeInFlight.set(false)
+        if (!running) return@Runnable
+        lastMainMs = SystemClock.uptimeMillis()
+        resolveViewRootOnMain()
+        checkBatchedInputOnMain()
+        checkPendingInputOnMain()
+    }
+
+    private fun checkPendingInputOnMain() {
         val root = viewRoot ?: return
         val count = try { pendingCountField?.getInt(root) ?: 0 } catch (_: Throwable) { 0 }
         val now = SystemClock.uptimeMillis()
@@ -105,24 +167,18 @@ class ChoreographerWatchdog {
             return
         }
         if (now - pendingSinceMs >= BATCH_STUCK_MS) {
+            @Suppress("UNUSED_VARIABLE")
             val scheduled = try { processScheduledField?.getBoolean(root) } catch (_: Throwable) { null }
             pendingSinceMs = 0L
-            main.post {
-                try {
-                    doProcess?.invoke(root)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "manual process failed", t)
-                }
+            try {
+                doProcess?.invoke(root)
+            } catch (t: Throwable) {
+                Log.w(TAG, "manual process failed", t)
             }
         }
     }
 
-    /**
-     * A batch of pen MOVE events is normally consumed within a frame. If ViewRootImpl keeps the
-     * "batched input scheduled" flag set for many ticks, the consume callback was lost and queued
-     * input would wait forever: consume it by hand.
-     */
-    private fun checkBatchedInput() {
+    private fun checkBatchedInputOnMain() {
         val root = viewRoot ?: return
         val flag = batchedFlag ?: return
         val stuck = try { flag.getBoolean(root) } catch (_: Throwable) { false }
@@ -137,32 +193,42 @@ class ChoreographerWatchdog {
         }
         if (now - batchStuckSinceMs >= BATCH_STUCK_MS) {
             batchStuckSinceMs = 0L
-            main.post {
-                try {
-                    doConsume?.invoke(root, System.nanoTime())
-                } catch (t: Throwable) {
-                    Log.w(TAG, "manual consume failed", t)
-                }
+            try {
+                doConsume?.invoke(root, System.nanoTime())
+            } catch (t: Throwable) {
+                Log.w(TAG, "manual consume failed", t)
             }
         }
     }
 
-    /** Polls often so queued pen events are released within ~100ms instead of waiting on the panel's frame pace. */
+    /** Polls during active gestures + settle window so queued pen events release within ~100ms. */
     private val fastTick = object : Runnable {
         override fun run() {
-            if (!running) return
-            checkBatchedInput()
-            checkPendingInput()
+            if (!isArmedNow()) {
+                ticksScheduled.set(false)
+                main.post {
+                    batchStuckSinceMs = 0L
+                    pendingSinceMs = 0L
+                }
+                return
+            }
+            if (mainProbeInFlight.compareAndSet(false, true)) {
+                main.post(mainInputProbeRunnable)
+            }
             worker?.postDelayed(this, FAST_TICK_MS)
         }
     }
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!running) return
+            if (!isArmedNow()) {
+                ticksScheduled.set(false)
+                return
+            }
             val probeStart = SystemClock.uptimeMillis()
-            main.post { resolveViewRoot() }
             main.post {
+                if (!running) return@post
+                resolveViewRootOnMain()
                 lastMainMs = SystemClock.uptimeMillis()
                 choreographer?.postFrameCallback { lastAckMs = SystemClock.uptimeMillis() }
             }
@@ -202,12 +268,20 @@ class ChoreographerWatchdog {
         }
     }
 
-    private companion object {
-        const val TAG = "ChoreoWd"
-        const val TICK_MS = 500L
-        const val CHECK_DELAY_MS = 600L
-        const val RECOVERY_COOLDOWN_MS = 1500L
-        const val BATCH_STUCK_MS = 80L
-        const val FAST_TICK_MS = 40L
+    companion object {
+        private const val TAG = "ChoreoWd"
+        private const val TICK_MS = 500L
+        private const val CHECK_DELAY_MS = 600L
+        private const val RECOVERY_COOLDOWN_MS = 1500L
+        private const val BATCH_STUCK_MS = 80L
+        private const val FAST_TICK_MS = 40L
+        private const val SETTLE_WINDOW_MS = 1500L
+
+        @Volatile
+        private var activeInstance: ChoreographerWatchdog? = null
+
+        internal fun notifyTouchGesture(active: Boolean) {
+            activeInstance?.armWindow(gestureActive = active)
+        }
     }
 }

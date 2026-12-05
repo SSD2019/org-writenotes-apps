@@ -78,16 +78,29 @@ import com.orgwritenotes.ink.WriteCanvasBlockView
 import com.orgwritenotes.ink.WriteNativeBridge
 import com.orgwritenotes.ink.WritePenTip
 import com.orgwritenotes.ink.WriteTemplateStyle
+import com.orgwritenotes.sync.AppLogger
 import com.orgwritenotes.sync.ConnectionState
 import com.orgwritenotes.sync.EmacsSyncClient
 import com.orgwritenotes.ui.OrgWriteNotesTabletScreen
 import com.orgwritenotes.ui.TabletKeyDispatcher
 import com.orgwritenotes.ui.UiPrefs
+import androidx.activity.compose.DesktopBackDispatcher
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.system.exitProcess
 
 data class LinuxCliConfig(
@@ -227,6 +240,7 @@ fun main(args: Array<String>) {
 
     val context = Context.instance
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    AppLogger.load(context)
     StrokeTuning.load(context)
     UiPrefs.load(context)
     StrokeClipboard.load(context)
@@ -271,7 +285,11 @@ fun main(args: Array<String>) {
                         isAltPressed = composeKey.isAltPressed,
                         isMetaPressed = composeKey.isMetaPressed
                     )
-                    TabletKeyDispatcher.handler?.invoke(androidEv) == true
+                    if (TabletKeyDispatcher.handler?.invoke(androidEv) == true) {
+                        true
+                    } else {
+                        DesktopBackDispatcher.handleKeyEvent(androidEv)
+                    }
                 } else {
                     false
                 }
@@ -363,6 +381,49 @@ fun main(args: Array<String>) {
     }
 }
 
+fun resolvePopupNodeId(cli: LinuxCliConfig): String {
+    return cli.nodeId?.takeIf { it.isNotBlank() }
+        ?: cli.orgFilePath?.takeIf { it.isNotBlank() }?.let { "file:${File(it).absolutePath}::line:1" }
+        ?: ""
+}
+
+internal fun readPopupSketchSvgzBase64(file: File): String {
+    if (!file.exists() || file.length() == 0L) return ""
+    return try {
+        val bytes = file.readBytes()
+        if (bytes.isEmpty()) return ""
+        val isGzip = bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()
+        val svgzBytes = if (isGzip) {
+            bytes
+        } else {
+            val baos = ByteArrayOutputStream()
+            GZIPOutputStream(baos).use { it.write(bytes) }
+            baos.toByteArray()
+        }
+        Base64.encodeToString(svgzBytes, Base64.NO_WRAP)
+    } catch (_: Exception) {
+        ""
+    }
+}
+
+internal fun writePopupSketchAtomically(sketchFile: File, svgzBytes: ByteArray) {
+    if (svgzBytes.isEmpty()) return
+    val isGzip = svgzBytes.size >= 2 && svgzBytes[0] == 0x1f.toByte() && svgzBytes[1] == 0x8b.toByte()
+    val diskBytes = if (sketchFile.extension.equals("svg", ignoreCase = true) && isGzip) {
+        GZIPInputStream(ByteArrayInputStream(svgzBytes)).use { it.readBytes() }
+    } else {
+        svgzBytes
+    }
+    val absTarget = sketchFile.absoluteFile
+    val parent = absTarget.parentFile
+    parent?.mkdirs()
+    val tmpFile = File(parent, "${absTarget.name}.tmp")
+    tmpFile.writeBytes(diskBytes)
+    if (!tmpFile.renameTo(absTarget)) {
+        Files.move(tmpFile.toPath(), absTarget.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
 /**
  * Quick Single-Sketch Popup Mode (`--sketch <path.svgz>`):
  * Opens a single `.svgz` or `.svg` file directly in full-screen stylus mode with all
@@ -375,21 +436,23 @@ fun LinuxPopupSketchEditorScreen(
     syncClient: EmacsSyncClient,
     onDoneAndClose: () -> Unit
 ) {
-    val sketchFile = remember(cli.sketchPath) { File(cli.sketchPath!!) }
-    val nodeId = remember(cli.nodeId, cli.orgFilePath, sketchFile) {
-        cli.nodeId?.takeIf { it.isNotBlank() }
-            ?: cli.orgFilePath?.takeIf { it.isNotBlank() }?.let { "file:$it::1" }
-            ?: ""
-    }
+    val sketchFile = remember(cli.sketchPath) { File(cli.sketchPath!!).absoluteFile }
+    val nodeId = remember(cli.nodeId, cli.orgFilePath) { resolvePopupNodeId(cli) }
     val connectionState by syncClient.connectionState.collectAsState()
+    val scope = rememberCoroutineScope()
+    val diskSaveLock = remember(sketchFile) { Any() }
 
-    var initialSvgzBase64 by remember { mutableStateOf("") }
+    val initialSvgzBase64 = remember(sketchFile) { readPopupSketchSvgzBase64(sketchFile) }
+    val initialLoadComplete = remember(sketchFile) { AtomicBoolean(initialSvgzBase64.isBlank()) }
+    var loadedPath by remember { mutableStateOf<String?>(null) }
+
     var activeCanvasView by remember { mutableStateOf<WriteCanvasBlockView?>(null) }
     var activeMode by remember { mutableStateOf(StylusToolMode.PEN) }
     var activeColorArgb by remember { mutableIntStateOf(0xFF1A1A1A.toInt()) }
     var activeStrokeWidth by remember { mutableStateOf(2.6f) }
     var templateIndex by remember { mutableIntStateOf(0) }
     var lastSavedTimeText by remember { mutableStateOf("Ready") }
+    var isClosing by remember { mutableStateOf(false) }
 
     val penPresets = remember {
         listOf(
@@ -401,25 +464,17 @@ fun LinuxPopupSketchEditorScreen(
         )
     }
 
-    fun readSketchBase64FromDisk(file: File): String {
-        if (!file.exists() || file.length() == 0L) return ""
-        return try {
-            val bytes = file.readBytes()
-            Base64.encodeToString(bytes, Base64.NO_WRAP)
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
     fun writeSketchBase64ToDiskAndSync(svgzBase64: String, w: Int, h: Int) {
         if (svgzBase64.isBlank()) return
         try {
             val bytes = Base64.decode(svgzBase64, Base64.DEFAULT)
             if (bytes.isEmpty()) return
-            sketchFile.parentFile?.mkdirs()
-            sketchFile.writeBytes(bytes)
-            val isConnected = connectionState == ConnectionState.CONNECTED_ADB ||
-                connectionState == ConnectionState.CONNECTED_NETWORK
+            synchronized(diskSaveLock) {
+                writePopupSketchAtomically(sketchFile, bytes)
+            }
+            val curState = syncClient.connectionState.value
+            val isConnected = curState == ConnectionState.CONNECTED_ADB ||
+                curState == ConnectionState.CONNECTED_NETWORK
             if (nodeId.isNotEmpty() && isConnected) {
                 syncClient.flushPendingInkCommit(
                     nodeId = nodeId,
@@ -436,8 +491,44 @@ fun LinuxPopupSketchEditorScreen(
         }
     }
 
-    LaunchedEffect(sketchFile) {
-        initialSvgzBase64 = readSketchBase64FromDisk(sketchFile)
+    DisposableEffect(Unit) {
+        TabletKeyDispatcher.handler = { ev ->
+            if (ev.action != KeyEvent.ACTION_DOWN) {
+                false
+            } else if (ev.isCtrlPressed && ev.keyCode == KeyEvent.KEYCODE_Z) {
+                if (ev.isShiftPressed) activeCanvasView?.performRedo() else activeCanvasView?.performUndo()
+                true
+            } else if (ev.isCtrlPressed && !ev.isShiftPressed && ev.keyCode == KeyEvent.KEYCODE_Y) {
+                activeCanvasView?.performRedo()
+                true
+            } else if (ev.isCtrlPressed && !ev.isShiftPressed && ev.keyCode == KeyEvent.KEYCODE_C) {
+                activeCanvasView?.copySelectedStrokes()
+                true
+            } else if (ev.isCtrlPressed && !ev.isShiftPressed && ev.keyCode == KeyEvent.KEYCODE_X) {
+                activeCanvasView?.cutSelectedStrokes()
+                true
+            } else if (ev.isCtrlPressed && !ev.isShiftPressed && ev.keyCode == KeyEvent.KEYCODE_V) {
+                activeCanvasView?.pasteClipboardStrokes()
+                true
+            } else if (!ev.isCtrlPressed && !ev.isAltPressed &&
+                (ev.keyCode == KeyEvent.KEYCODE_DEL || ev.keyCode == KeyEvent.KEYCODE_FORWARD_DEL)
+            ) {
+                activeCanvasView?.deleteSelectedStrokes()
+                true
+            } else if (!ev.isCtrlPressed && !ev.isAltPressed && ev.keyCode == KeyEvent.KEYCODE_E) {
+                val isEraser = activeMode == StylusToolMode.ERASER || activeMode == StylusToolMode.ERASER_RULED
+                activeMode = if (isEraser) StylusToolMode.PEN else StylusToolMode.ERASER
+                activeCanvasView?.configureTool(activeMode, activeColorArgb, activeStrokeWidth)
+                true
+            } else if (!ev.isCtrlPressed && !ev.isAltPressed && ev.keyCode == KeyEvent.KEYCODE_L) {
+                activeMode = if (activeMode == StylusToolMode.SELECT_LASSO) StylusToolMode.PEN else StylusToolMode.SELECT_LASSO
+                activeCanvasView?.configureTool(activeMode, activeColorArgb, activeStrokeWidth)
+                true
+            } else {
+                false
+            }
+        }
+        onDispose { TabletKeyDispatcher.handler = null }
     }
 
     Column(
@@ -639,12 +730,20 @@ fun LinuxPopupSketchEditorScreen(
                     }
 
                     Button(
+                        enabled = !isClosing,
                         onClick = {
-                            activeCanvasView?.let { cv ->
-                                val b64 = cv.exportSvgzBase64()
-                                writeSketchBase64ToDiskAndSync(b64, cv.canvasWidthPx, cv.canvasHeightPx)
+                            if (isClosing) return@Button
+                            isClosing = true
+                            val cv = activeCanvasView
+                            scope.launch(Dispatchers.IO) {
+                                if (cv != null && initialLoadComplete.get()) {
+                                    val b64 = cv.exportSvgzBase64()
+                                    writeSketchBase64ToDiskAndSync(b64, cv.canvasWidthPx, cv.canvasHeightPx)
+                                }
+                                withContext(Dispatchers.Main) {
+                                    onDoneAndClose()
+                                }
                             }
-                            onDoneAndClose()
                         },
                         shape = RoundedCornerShape(8.dp)
                     ) {
@@ -654,7 +753,7 @@ fun LinuxPopupSketchEditorScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Save & Close", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (isClosing) "Saving…" else "Save & Close", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -673,8 +772,14 @@ fun LinuxPopupSketchEditorScreen(
                         yRuling = 40,
                         isZoomedMode = true,
                         onStrokeCommitted = { _, w, h, exportFn ->
-                            val b64 = exportFn(true)
-                            writeSketchBase64ToDiskAndSync(b64, w, h)
+                            if (!initialLoadComplete.get()) {
+                                exportFn(false)
+                            } else {
+                                scope.launch(Dispatchers.IO) {
+                                    val b64 = exportFn(true)
+                                    writeSketchBase64ToDiskAndSync(b64, w, h)
+                                }
+                            }
                         },
                         onHeightExpanded = { }
                     ).apply {
@@ -684,14 +789,31 @@ fun LinuxPopupSketchEditorScreen(
                             strokeWidth = activeStrokeWidth,
                             tip = WritePenTip.ROUND
                         )
+                        loadedPath = sketchFile.absolutePath
                         if (initialSvgzBase64.isNotBlank()) {
-                            loadFromBase64Svgz(initialSvgzBase64)
+                            initialLoadComplete.set(false)
+                            loadFromBase64Svgz(initialSvgzBase64) {
+                                initialLoadComplete.set(true)
+                            }
+                        } else {
+                            initialLoadComplete.set(true)
                         }
                         activeCanvasView = this
                     }
                 },
                 update = { view ->
                     activeCanvasView = view
+                    if (loadedPath != sketchFile.absolutePath) {
+                        loadedPath = sketchFile.absolutePath
+                        if (initialSvgzBase64.isNotBlank()) {
+                            initialLoadComplete.set(false)
+                            view.loadFromBase64Svgz(initialSvgzBase64) {
+                                initialLoadComplete.set(true)
+                            }
+                        } else {
+                            initialLoadComplete.set(true)
+                        }
+                    }
                 }
             )
         }
