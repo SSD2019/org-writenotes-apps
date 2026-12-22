@@ -680,7 +680,8 @@ internal fun InkCanvasBlockCard(
                                 },
                                 onLaserPoint = { lx, ly ->
                                     latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
-                                }
+                                },
+                                onEditGesture = { active -> latestSyncClient.setLocalEditActive(latestFileName, active) }
                             ).apply {
                                 setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
                                 loadFromBase64Svgz(block.svgzBase64)

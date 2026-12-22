@@ -86,6 +86,8 @@ internal fun RecentNodesSidebarContent(
     onSelectGalleryItem: (OrgGalleryItem) -> Unit = {},
     onClearHistory: () -> Unit,
     onOpenConflicts: () -> Unit = {},
+    rejectedCount: Int = 0,
+    onOpenRejectedEdits: () -> Unit = {},
     isPinned: Boolean,
     onTogglePin: () -> Unit,
     onClose: (() -> Unit)? = null
@@ -165,6 +167,22 @@ internal fun RecentNodesSidebarContent(
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (isEInk) Color.Black else Color(0xFFFBBF24))
                     .clickable { onOpenConflicts() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+
+        if (rejectedCount > 0) {
+            Text(
+                text = "⚠ $rejectedCount edit${if (rejectedCount > 1) "s" else ""} refused by Emacs · Review",
+                color = if (isEInk) Color.White else Color(0xFF1E293B),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isEInk) Color.Black else Color(0xFFFBBF24))
+                    .clickable { onOpenRejectedEdits() }
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             )
             Spacer(modifier = Modifier.height(10.dp))

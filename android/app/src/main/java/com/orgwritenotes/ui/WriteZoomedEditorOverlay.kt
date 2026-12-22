@@ -335,7 +335,8 @@ fun WriteZoomedEditorOverlay(
                             },
                             onLaserPoint = { lx, ly ->
                                 latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
-                            }
+                            },
+                            onEditGesture = { active -> latestSyncClient.setLocalEditActive(latestFileName, active) }
                         ).apply {
                             singleTouchPanInZoomedMode = singleTouchPan
                             setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)

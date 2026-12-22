@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -39,6 +40,7 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -65,19 +67,47 @@ private data class QueuedMutation(
     val nodeId: String = "",
     val fileName: String = "",
     val key: String = "",
-    val baseEtag: String = ""
+    val baseEtag: String = "",
+    /** Already written to a socket at least once, so Emacs may have applied it even without a reply. */
+    val sent: Boolean = false,
+    val onAck: ((JSONObject) -> Unit)? = null
 )
 
-/** Builds a queue entry with its dedupe keys extracted once, so the large payload is never re-parsed. */
-private fun queuedMutation(method: String, params: JSONObject, json: String = params.toString()) =
-    QueuedMutation(
+/**
+ * Builds a queue entry with its dedupe keys extracted once, so the large payload is never re-parsed.
+ * Node edits get a `mutationId`, which lets Emacs recognise an edit that is resent after a lost reply.
+ */
+private fun queuedMutation(
+    method: String,
+    params: JSONObject,
+    json: String? = null,
+    onAck: ((JSONObject) -> Unit)? = null
+): QueuedMutation {
+    val needsId = method.startsWith("node.") && !params.has("mutationId")
+    if (needsId) params.put("mutationId", UUID.randomUUID().toString())
+    return QueuedMutation(
         method = method,
-        paramsJson = json,
-        nodeId = params.optString("nodeId", "").takeIf { it != "null" }.orEmpty(),
-        fileName = params.optString("fileName", "").takeIf { it != "null" }.orEmpty(),
-        key = params.optString("key", "").takeIf { it != "null" }.orEmpty(),
-        baseEtag = params.optString("baseEtag", "").takeIf { it != "null" }.orEmpty()
+        paramsJson = if (json == null || needsId) params.toString() else json,
+        nodeId = params.cleanString("nodeId"),
+        fileName = params.cleanString("fileName"),
+        key = params.cleanString("key"),
+        baseEtag = params.cleanString("baseEtag"),
+        onAck = onAck
     )
+}
+
+private fun JSONObject.cleanString(name: String): String = optString(name, "").takeIf { it != "null" }.orEmpty()
+
+/** An edit Emacs refused. Kept (also across restarts) until the user retries or discards it. */
+data class RejectedEdit(
+    val method: String,
+    val paramsJson: String,
+    val fileName: String,
+    val message: String
+)
+
+/** The tablet's side of an unresolved sketch conflict: its copy's file name in Emacs, and its latest bytes. */
+private data class OpenConflict(val conflictFile: String, val svgzBase64: String)
 
 private data class PendingInkCommit(
     val nodeId: String,
@@ -121,10 +151,18 @@ class EmacsSyncClient(
     private val etagPersistRunning = AtomicBoolean(false)
     private val etagPersistDirty = AtomicBoolean(false)
 
-    private val recoveryJobs = ConcurrentHashMap<String, Job>()
-    private val recoveryCommitSeq = AtomicLong(0)
-    private val inFlightRecoverySeq = ConcurrentHashMap<String, Long>()
-    private val inFlightInkCommits = ConcurrentHashMap<String, MutableSet<Long>>()
+    /** Queue entry currently awaiting Emacs's reply; guarded by [queueLock]. */
+    private var inFlightMutationId: Long? = null
+
+    /** Sketches whose debounced strokes are being exported but are not queued yet. */
+    private val exportingInk = ConcurrentHashMap<String, Int>()
+    private val exportLock = Any()
+
+    /** Sketches with the pen (or eraser) down right now, and those that missed an update because of it. */
+    private val activeLocalEdits: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val missedUpdates: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private val openConflicts = ConcurrentHashMap<String, OpenConflict>()
     private val recoveryFileLock = Any()
 
     // Bounded in-memory LRU cache (max 32 entries) for gallery thumbnails & `ink.get` fetches
@@ -157,9 +195,13 @@ class EmacsSyncClient(
     private val connectGeneration = AtomicInteger(0)
     private val commitDebounceJobs = ConcurrentHashMap<String, Job>()
     private val pendingInkCommits = ConcurrentHashMap<String, PendingInkCommit>()
+    private val firstPendingInkAtMs = ConcurrentHashMap<String, Long>()
 
     companion object {
         const val INK_COMMIT_DEBOUNCE_MS = 1200L
+
+        /** Longest a stroke waits for a pause in writing before it is saved anyway. */
+        const val INK_COMMIT_MAX_WAIT_MS = 10_000L
         const val PROTOCOL_VERSION = 2
         const val LARGE_SKETCH_BASE64_CHARS = 1_500_000
         private const val MAX_SKETCH_LRU_ENTRIES = 32
@@ -168,6 +210,12 @@ class EmacsSyncClient(
         private const val RPC_ERR_DISCONNECTED = -1
         private const val RPC_ERR_TIMEOUT = -2
         private const val RPC_ERR_UNAUTHENTICATED = -32001
+        private const val KEY_REJECTED_EDITS = "rejected_edits"
+        private const val KEY_CONFLICTED_FILES = "conflicted_files"
+        private const val RESEND_DELAY_MS = 2_000L
+
+        /** OkHttp closes the socket instead of queueing more than 16 MiB. */
+        private const val MAX_RPC_CHARS = 15_500_000
         private val RECONNECT_BACKOFF_MS = longArrayOf(1000, 2000, 5000, 10000)
     }
 
@@ -255,10 +303,12 @@ class EmacsSyncClient(
         rpcTimeoutReaperJob?.cancel()
         sessionEstablished = false
         // Release the retained native sessions of commits that will never run.
+        // The scope may already be cancelled, so write their strokes to the recovery files here.
         for (fileName in pendingInkCommits.keys.toList()) {
-            pendingInkCommits.remove(fileName)?.let { runCatching { it.exportSvgzBase64Provider(false) } }
+            val pending = pendingInkCommits.remove(fileName) ?: continue
+            val b64 = runCatching { pending.exportSvgzBase64Provider(recoveryDir != null) }.getOrDefault("")
+            if (b64.isNotEmpty()) writeRecovery(fileName, inkCommitParams(pending, b64).toString())
         }
-        inFlightInkCommits.clear()
         connectGeneration.incrementAndGet()
         webSocket?.cancel()
         webSocket = null
@@ -374,7 +424,6 @@ class EmacsSyncClient(
         pendingCallbacks.clear()
         pendingMethods.clear()
         pendingSentAtMs.clear()
-        inFlightInkCommits.clear()
         val errorCbs = pendingErrorCallbacks.keys.toList().mapNotNull { pendingErrorCallbacks.remove(it) }
         for (cb in errorCbs) {
             runCatching { cb(code, reason) }
@@ -464,7 +513,6 @@ class EmacsSyncClient(
                     val sent = sendRpc(
                         method = "session.hello",
                         params = params,
-                        queueIfOffline = false,
                         allowDuringHandshake = true,
                         onRpcError = { code, errMsg ->
                             if (gen != connectGeneration.get()) return@sendRpc
@@ -600,7 +648,7 @@ class EmacsSyncClient(
             put("filter", "pushed_history")
             put("query", query)
         }
-        sendRpc("node.list", params, queueIfOffline = false) { result ->
+        sendRpc("node.list", params) { result ->
             val remoteList = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
             if (remoteList.isNotEmpty()) {
                 val merged = (remoteList + _nodeSummaries.value)
@@ -616,7 +664,7 @@ class EmacsSyncClient(
         val params = JSONObject().apply {
             put("filter", "buffer_outline")
         }
-        sendRpc("node.list", params, queueIfOffline = false) { result ->
+        sendRpc("node.list", params) { result ->
             _bufferOutline.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
         }
     }
@@ -626,7 +674,7 @@ class EmacsSyncClient(
             put("filter", "agenda")
             put("query", query)
         }
-        sendRpc("node.list", params, queueIfOffline = false) { result ->
+        sendRpc("node.list", params) { result ->
             _agendaNodes.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
         }
     }
@@ -637,7 +685,7 @@ class EmacsSyncClient(
     fun searchNodesForPalette(query: String) {
         val params = JSONObject().put("filter", "search").put("query", query)
         val seq = paletteSearchSeq.incrementAndGet()
-        sendRpc("node.list", params, queueIfOffline = false) { result ->
+        sendRpc("node.list", params) { result ->
             if (seq == paletteSearchSeq.get()) {
                 _paletteSearchNodes.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
             }
@@ -650,7 +698,7 @@ class EmacsSyncClient(
             put("query", query)
         }
         val seq = searchSeq.incrementAndGet()
-        sendRpc("node.list", params, queueIfOffline = false) { result ->
+        sendRpc("node.list", params) { result ->
             if (seq == searchSeq.get()) {
                 _searchNodes.value = OrgWireCodec.parseSummaryList(result.optJSONArray("nodes"))
             }
@@ -667,12 +715,13 @@ class EmacsSyncClient(
                 put("omitBytes", true)
             }
         }
-        sendRpc("sketch.listGallery", params, queueIfOffline = false) { result ->
+        sendRpc("sketch.listGallery", params) { result ->
             val items = OrgWireCodec.parseGalleryList(result.optJSONArray("sketches"))
+            val localInk = items.map { it.fileName }.filter { hasLocalPendingInk(it) }.toSet()
             synchronized(sketchSvgzCacheLock) {
                 for (item in items) {
                     val b64 = item.svgzBase64
-                    if (!b64.isNullOrEmpty()) {
+                    if (!b64.isNullOrEmpty() && item.fileName !in localInk) {
                         sketchSvgzCache[item.fileName] = b64
                     }
                 }
@@ -702,14 +751,13 @@ class EmacsSyncClient(
         val sent = sendRpc(
             method = "ink.get",
             params = params,
-            queueIfOffline = false,
             onError = {
                 val localFallback = findLocalBlockSvgz(fileName)
                 launchOnMainOrScope { onResult(localFallback) }
             }
         ) { result ->
             val b64 = result.optString("svgzBase64", "").takeIf { it.isNotEmpty() && it != "null" }
-            if (b64 != null) {
+            if (b64 != null && !hasLocalPendingInk(fileName)) {
                 synchronized(sketchSvgzCacheLock) {
                     sketchSvgzCache[fileName] = b64
                 }
@@ -765,7 +813,6 @@ class EmacsSyncClient(
         val sent = sendRpc(
             method = "ink.recognizeSvg",
             params = params,
-            queueIfOffline = false,
             onError = { runFallback() }
         ) { result ->
             val serverText = result.optString("text", "").takeIf { it != "null" }?.trim().orEmpty()
@@ -794,10 +841,7 @@ class EmacsSyncClient(
             put("mode", mode)
             put("createSketch", createSketch)
         }
-        sendRpc("node.create", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-            fetchBufferOutline()
-        }
+        enqueueMutation("node.create", params, onAck = { fetchBufferOutline() })
     }
 
     fun clearHistory() {
@@ -823,8 +867,10 @@ class EmacsSyncClient(
             return
         }
         val params = JSONObject().apply { put("nodeId", nodeId) }
-        sendRpc("node.get", params, queueIfOffline = false) { result ->
-            updateActiveSnapshot(result)
+        sendRpc("node.get", params) { result ->
+            // Edits still on their way to Emacs are missing from this reply; the last one's own reply has them all.
+            val superseded = _activeSnapshot.value?.nodeId == nodeId && hasQueuedNodeEdits(nodeId)
+            if (!superseded) updateActiveSnapshot(result)
         }
     }
 
@@ -878,8 +924,29 @@ class EmacsSyncClient(
             if (scheduled != null) put("scheduled", scheduled)
             if (deadline != null) put("deadline", deadline)
         }
-        sendRpc("node.updateHeader", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
+        enqueueMutation("node.updateHeader", params)
+    }
+
+    /** Text of the item shown at [line]; Emacs checks it so a stale line number can't hit another item. */
+    private fun checklistItemText(nodeId: String, line: Int): String? =
+        _activeSnapshot.value?.takeIf { it.nodeId == nodeId }?.blocks
+            ?.filterIsInstance<OrgBlock.ChecklistBlock>()
+            ?.firstNotNullOfOrNull { blk -> blk.items.firstOrNull { it.line == line }?.text }
+
+    /** Moves every block and checklist item below [line] by [delta] lines, as Emacs will. */
+    private fun shiftLinesBelow(blocks: List<OrgBlock>, line: Int, delta: Int): List<OrgBlock> {
+        fun moved(n: Int) = if (n > line) n + delta else n
+        return blocks.map { blk ->
+            val start = moved(blk.startLine)
+            val end = moved(blk.endLine)
+            when (blk) {
+                is OrgBlock.ChecklistBlock ->
+                    blk.copy(startLine = start, endLine = end, items = blk.items.map { it.copy(line = moved(it.line)) })
+                is OrgBlock.InkCanvasBlock -> blk.copy(startLine = start, endLine = end)
+                is OrgBlock.ParagraphBlock -> blk.copy(startLine = start, endLine = end)
+                is OrgBlock.CodeBlock -> blk.copy(startLine = start, endLine = end)
+                is OrgBlock.TableBlock -> blk.copy(startLine = start, endLine = end)
+            }
         }
     }
 
@@ -888,6 +955,7 @@ class EmacsSyncClient(
     }
 
     fun setCheckboxState(nodeId: String, line: Int, state: ChecklistState) {
+        val itemText = checklistItemText(nodeId, line)
         mutateActiveSnapshotOptimistically(nodeId) { cur ->
             cur.copy(blocks = cur.blocks.map { blk ->
                 if (blk is OrgBlock.ChecklistBlock) {
@@ -902,11 +970,10 @@ class EmacsSyncClient(
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("line", line)
+            if (itemText != null) put("itemText", itemText)
             put("state", state.toWire())
         }
-        sendRpc("node.toggleCheckbox", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.toggleCheckbox", params)
     }
 
     fun updateChecklistItem(
@@ -916,6 +983,7 @@ class EmacsSyncClient(
         state: ChecklistState? = null,
         action: String? = null
     ) {
+        val itemText = checklistItemText(nodeId, line)
         if (action == null && (text != null || state != null)) {
             mutateActiveSnapshotOptimistically(nodeId) { cur ->
                 cur.copy(blocks = cur.blocks.map { blk ->
@@ -939,36 +1007,34 @@ class EmacsSyncClient(
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("line", line)
+            if (itemText != null) put("itemText", itemText)
             if (text != null) put("text", text)
             if (state != null) put("state", state.toWire())
             if (action != null) put("action", action)
         }
-        sendRpc("node.updateChecklistItem", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.updateChecklistItem", params)
     }
 
     fun deleteChecklistItem(nodeId: String, line: Int) {
+        val itemText = checklistItemText(nodeId, line)
         mutateActiveSnapshotOptimistically(nodeId) { cur ->
-            cur.copy(
-                blocks = cur.blocks.mapNotNull { blk ->
-                    if (blk is OrgBlock.ChecklistBlock) {
-                        val remaining = blk.items.filterNot { it.line == line }
-                            .mapIndexed { idx, it -> it.copy(index = idx) }
-                        if (remaining.isEmpty()) null else blk.copy(items = remaining)
-                    } else {
-                        blk
-                    }
+            val kept = cur.blocks.mapNotNull { blk ->
+                if (blk is OrgBlock.ChecklistBlock) {
+                    val remaining = blk.items.filterNot { it.line == line }
+                        .mapIndexed { idx, it -> it.copy(index = idx) }
+                    if (remaining.isEmpty()) null else blk.copy(items = remaining)
+                } else {
+                    blk
                 }
-            )
+            }
+            cur.copy(blocks = shiftLinesBelow(kept, line, -1))
         }
         val params = JSONObject().apply {
             put("nodeId", nodeId)
             put("line", line)
+            if (itemText != null) put("itemText", itemText)
         }
-        sendRpc("node.deleteChecklistItem", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.deleteChecklistItem", params)
     }
 
     fun executeCodeBlock(nodeId: String, startLine: Int) {
@@ -976,7 +1042,7 @@ class EmacsSyncClient(
             put("nodeId", nodeId)
             put("startLine", startLine)
         }
-        sendRpc("node.executeCodeBlock", params, queueIfOffline = false) { result ->
+        sendRpc("node.executeCodeBlock", params) { result ->
             updateActiveSnapshot(result)
         }
     }
@@ -1004,9 +1070,7 @@ class EmacsSyncClient(
             put("col", col)
             put("value", value)
         }
-        sendRpc("node.updateTableCell", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.updateTableCell", params)
     }
 
     fun clockIn(nodeId: String, effort: String? = null) {
@@ -1014,14 +1078,14 @@ class EmacsSyncClient(
             put("nodeId", nodeId)
             if (!effort.isNullOrBlank()) put("effort", effort.trim())
         }
-        sendRpc("node.clockIn", params, queueIfOffline = false) { result ->
+        sendRpc("node.clockIn", params) { result ->
             updateActiveSnapshot(result)
         }
     }
 
     fun clockOut(nodeId: String) {
         val params = JSONObject().apply { put("nodeId", nodeId) }
-        sendRpc("node.clockOut", params, queueIfOffline = false) { result ->
+        sendRpc("node.clockOut", params) { result ->
             updateActiveSnapshot(result)
         }
     }
@@ -1038,9 +1102,7 @@ class EmacsSyncClient(
             put("mode", mode)
             if (!fileName.isNullOrEmpty()) put("fileName", fileName)
         }
-        sendRpc("node.insertOcrText", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.insertOcrText", params)
     }
 
     fun sendLaserPoint(nodeId: String, fileName: String, x: Float, y: Float) {
@@ -1050,7 +1112,7 @@ class EmacsSyncClient(
             put("x", x.toDouble())
             put("y", y.toDouble())
         }
-        sendRpc("ink.laser", params, queueIfOffline = false)
+        sendRpc("ink.laser", params)
     }
 
     private fun insertBlockAfterLine(blocks: List<OrgBlock>, afterLine: Int?, newBlock: OrgBlock): List<OrgBlock> {
@@ -1089,9 +1151,7 @@ class EmacsSyncClient(
             if (afterLine != null) put("afterLine", afterLine)
             put("text", text)
         }
-        sendRpc("node.insertParagraph", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.insertParagraph", params)
     }
 
     fun insertChecklistBlock(
@@ -1121,9 +1181,7 @@ class EmacsSyncClient(
             if (afterLine != null) put("afterLine", afterLine)
             put("text", firstItemText)
         }
-        sendRpc("node.insertChecklist", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.insertChecklist", params)
     }
 
     fun addChecklistItem(nodeId: String, text: String, afterLine: Int? = null) {
@@ -1136,8 +1194,10 @@ class EmacsSyncClient(
                 cur.blocks.indexOfLast { it is OrgBlock.ChecklistBlock }
             }
             if (targetIdx >= 0) {
-                val target = cur.blocks[targetIdx] as OrgBlock.ChecklistBlock
-                val newLine = (afterLine ?: target.items.lastOrNull()?.line ?: target.endLine) + 1
+                val shown = cur.blocks[targetIdx] as OrgBlock.ChecklistBlock
+                val newLine = (afterLine ?: shown.items.lastOrNull()?.line ?: shown.endLine) + 1
+                val shifted = shiftLinesBelow(cur.blocks, newLine - 1, 1)
+                val target = shifted[targetIdx] as OrgBlock.ChecklistBlock
                 val newItem = ChecklistItem(
                     index = target.items.size,
                     line = newLine,
@@ -1146,9 +1206,9 @@ class EmacsSyncClient(
                 )
                 val updatedBlk = target.copy(
                     endLine = maxOf(target.endLine, newLine),
-                    items = target.items + newItem
+                    items = (target.items + newItem).sortedBy { it.line }.mapIndexed { i, it -> it.copy(index = i) }
                 )
-                cur.copy(blocks = cur.blocks.mapIndexed { i, b -> if (i == targetIdx) updatedBlk else b })
+                cur.copy(blocks = shifted.mapIndexed { i, b -> if (i == targetIdx) updatedBlk else b })
             } else {
                 val startLn = (afterLine ?: cur.blocks.lastOrNull()?.endLine ?: 1) + 1
                 val newBlk = OrgBlock.ChecklistBlock(
@@ -1165,9 +1225,7 @@ class EmacsSyncClient(
             put("text", text)
             if (afterLine != null) put("afterLine", afterLine)
         }
-        sendRpc("node.addChecklistItem", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.addChecklistItem", params)
     }
 
     fun updateParagraph(
@@ -1196,9 +1254,7 @@ class EmacsSyncClient(
             put("oldText", oldText)
             put("text", newText)
         }
-        sendRpc("node.updateParagraph", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.updateParagraph", params)
     }
 
     fun setProperty(nodeId: String, key: String, value: String) {
@@ -1216,17 +1272,13 @@ class EmacsSyncClient(
             put("key", key)
             put("value", value)
         }
-        sendRpc("node.setProperty", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.setProperty", params)
     }
 
     /** E4: Flag node for spaced repetition (org-drill / Anki). */
     fun flagAsFlashcard(nodeId: String, onComplete: (() -> Unit)? = null) {
         val params = JSONObject().apply { put("nodeId", nodeId) }
-        sendRpc("node.flagFlashcard", params, queueIfOffline = true) {
-            onComplete?.invoke()
-        }
+        enqueueMutation("node.flagFlashcard", params, onAck = { onComplete?.invoke() })
     }
 
     private fun buildBlankSvgzBase64(width: Int, height: Int, xRuling: Int = 40, yRuling: Int = 40): String {
@@ -1291,9 +1343,7 @@ class EmacsSyncClient(
             put("height", height)
             if (offlineFileName != null) put("fileName", offlineFileName)
         }
-        sendRpc("node.insertInkBlock", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.insertInkBlock", params)
     }
 
     fun deleteInkBlock(
@@ -1310,11 +1360,10 @@ class EmacsSyncClient(
 
         // Cancel pending debounce commits for this file and release retained native session
         commitDebounceJobs.remove(fileName)?.cancel()
-        pendingInkCommits.remove(fileName)?.let { abandoned ->
-            runCatching { abandoned.exportSvgzBase64Provider(false) }
-        }
-        inFlightRecoverySeq.remove(fileName)
-        inFlightInkCommits.remove(fileName)
+        dropPendingInk(fileName)
+        openConflicts.remove(fileName)
+        setConflicted(fileName, false)
+        dropRejectedInk(fileName)
         synchronized(sketchSvgzCacheLock) {
             sketchSvgzCache.remove(fileName)
         }
@@ -1334,9 +1383,9 @@ class EmacsSyncClient(
         // Cancel and purge any pending offline ink commits or creations for this file
         synchronized(queueLock) {
             offlineMutationQueue.removeAll {
-                (it.method == "ink.commit" || it.method == "node.insertInkBlock") && it.fileName == fileName
+                (it.method == "ink.commit" || (it.method == "node.insertInkBlock" && !it.sent)) && it.fileName == fileName
             }
-            _pendingOfflineCount.value = offlineMutationQueue.size
+            updateQueueCountLocked()
         }
         persistOfflineQueueToDisk()
 
@@ -1346,9 +1395,7 @@ class EmacsSyncClient(
             if (linkText.isNotEmpty()) put("linkText", linkText)
             put("deleteFile", deleteFileOnDisk)
         }
-        sendRpc("node.deleteInkBlock", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.deleteInkBlock", params)
     }
 
     fun insertInkBlockAtParagraphSplit(
@@ -1369,9 +1416,7 @@ class EmacsSyncClient(
             put("width", width)
             put("height", height)
         }
-        sendRpc("node.insertInkBlock", params, queueIfOffline = true) { result ->
-            updateActiveSnapshot(result)
-        }
+        enqueueMutation("node.insertInkBlock", params)
     }
 
     /**
@@ -1418,7 +1463,7 @@ class EmacsSyncClient(
             put("canvasWidth", canvasWidth)
             put("canvasHeight", canvasHeight)
         }
-        sendRpc("ink.delta", deltaParams, queueIfOffline = false)
+        sendRpc("ink.delta", deltaParams)
 
         val pending = PendingInkCommit(
             nodeId = nodeId,
@@ -1433,11 +1478,14 @@ class EmacsSyncClient(
             }
         }
 
+        // Every stroke restarts the timer, but never past the maximum wait: nonstop writing is saved too.
+        val now = System.nanoTime() / 1_000_000
+        val waited = now - (firstPendingInkAtMs.putIfAbsent(fileName, now) ?: now)
+        val wait = minOf(INK_COMMIT_DEBOUNCE_MS, INK_COMMIT_MAX_WAIT_MS - waited).coerceAtLeast(0)
         commitDebounceJobs.remove(fileName)?.cancel()
         commitDebounceJobs[fileName] = scope.launch(Dispatchers.IO) {
-            delay(INK_COMMIT_DEBOUNCE_MS)
-            val toCommit = pendingInkCommits.remove(fileName) ?: return@launch
-            executeInkCommit(toCommit)
+            delay(wait)
+            commitPendingInk(fileName)
         }
     }
 
@@ -1451,27 +1499,63 @@ class EmacsSyncClient(
      * on `Dispatchers.IO` so `.svgz` gzip compression and Base64 encoding never block the UI thread.
      */
     fun flushPendingInkCommits() {
-        val keys = pendingInkCommits.keys.toList()
-        for (fileName in keys) {
+        for (fileName in pendingInkCommits.keys.toList()) {
             commitDebounceJobs.remove(fileName)?.cancel()
-            val pending = pendingInkCommits.remove(fileName) ?: continue
-            scope.launch(Dispatchers.IO) {
-                executeInkCommit(pending)
-            }
+            scope.launch(Dispatchers.IO) { commitPendingInk(fileName) }
         }
     }
 
-    private fun executeInkCommit(pending: PendingInkCommit) {
-        val svgzBase64 = runCatching { pending.exportSvgzBase64Provider(true) }.getOrDefault("")
-        if (svgzBase64.isNotEmpty()) {
-            updateLocalBlockSvgz(
-                pending.nodeId,
-                pending.fileName,
-                pending.canvasWidth,
-                pending.canvasHeight,
-                svgzBase64
-            )
-            commitSvgz(pending.nodeId, pending.fileName, pending.canvasWidth, pending.canvasHeight, svgzBase64)
+    private fun dropPendingInk(fileName: String) {
+        firstPendingInkAtMs.remove(fileName)
+        pendingInkCommits.remove(fileName)?.let { abandoned ->
+            runCatching { abandoned.exportSvgzBase64Provider(false) }
+        }
+    }
+
+    /** Exports and queues [fileName]'s debounced strokes. Serialized, so an older export never lands last. */
+    private fun commitPendingInk(fileName: String) {
+        exportingInk.merge(fileName, 1, Int::plus)
+        try {
+            synchronized(exportLock) {
+                firstPendingInkAtMs.remove(fileName)
+                val pending = pendingInkCommits.remove(fileName) ?: return
+                val svgzBase64 = runCatching { pending.exportSvgzBase64Provider(true) }.getOrDefault("")
+                if (svgzBase64.isEmpty()) return
+                updateLocalBlockSvgz(
+                    pending.nodeId,
+                    pending.fileName,
+                    pending.canvasWidth,
+                    pending.canvasHeight,
+                    svgzBase64
+                )
+                sendInkCommit(inkCommitParams(pending, svgzBase64))
+            }
+        } finally {
+            exportingInk.compute(fileName) { _, n -> if (n == null || n <= 1) null else n - 1 }
+        }
+    }
+
+    private fun inkCommitParams(pending: PendingInkCommit, svgzBase64: String) = JSONObject().apply {
+        put("nodeId", pending.nodeId)
+        put("fileName", pending.fileName)
+        put("width", pending.canvasWidth)
+        put("height", pending.canvasHeight)
+        put("svgzBase64", svgzBase64)
+    }
+
+    /**
+     * Called by a canvas when the pen, eraser or selection drag goes down ([active]) and up again. Meanwhile an
+     * update from Emacs must not replace the sketch. If the gesture drew something, committing it reports a
+     * conflict and both versions are kept; if not, the missed update is fetched now.
+     */
+    fun setLocalEditActive(fileName: String, active: Boolean) {
+        if (active) {
+            activeLocalEdits.add(fileName)
+            return
+        }
+        activeLocalEdits.remove(fileName)
+        if (missedUpdates.remove(fileName) && !hasLocalPendingInk(fileName)) {
+            _activeSnapshot.value?.nodeId?.takeIf { it.isNotEmpty() }?.let { fetchNode(it) }
         }
     }
 
@@ -1520,9 +1604,7 @@ class EmacsSyncClient(
         svgzBase64: String
     ) {
         commitDebounceJobs.remove(fileName)?.cancel()
-        pendingInkCommits.remove(fileName)?.let { abandoned ->
-            runCatching { abandoned.exportSvgzBase64Provider(false) }
-        }
+        dropPendingInk(fileName)
         if (svgzBase64.isEmpty()) return
         updateLocalBlockSvgz(nodeId, fileName, canvasWidth, canvasHeight, svgzBase64)
         scope.launch(Dispatchers.IO) { commitSvgz(nodeId, fileName, canvasWidth, canvasHeight, svgzBase64) }
@@ -1555,33 +1637,33 @@ class EmacsSyncClient(
     /** Node each conflicted sketch belongs to, so the resolution RPC can locate its file. */
     private val conflictNodeIds = ConcurrentHashMap<String, String>()
 
-    private fun markInkInFlight(fileName: String, seq: Long) {
-        if (fileName.isEmpty()) return
-        inFlightInkCommits.computeIfAbsent(fileName) { ConcurrentHashMap.newKeySet() }.add(seq)
-    }
-
-    private fun unmarkInkInFlight(fileName: String, seq: Long) {
-        if (fileName.isEmpty()) return
-        inFlightInkCommits.computeIfPresent(fileName) { _, set ->
-            set.remove(seq)
-            if (set.isEmpty()) null else set
-        }
-    }
-
     /**
-     * True if [fileName] has uncommitted debounced strokes, an in-flight `ink.commit` RPC awaiting
-     * Emacs's response, or a queued offline `ink.commit` awaiting replay.
+     * True if [fileName] has ink Emacs hasn't confirmed: the pen is down, strokes await their debounce or
+     * export, a commit is queued or was refused, or the tablet's copy of an open conflict is on screen.
      */
     private fun hasLocalPendingInk(fileName: String): Boolean {
         if (fileName.isEmpty()) return false
-        if (pendingInkCommits.containsKey(fileName)) return true
-        if (inFlightInkCommits[fileName]?.isNotEmpty() == true) return true
-        synchronized(queueLock) {
-            if (offlineMutationQueue.any { it.method == "ink.commit" && it.fileName == fileName }) {
-                return true
-            }
-        }
-        return false
+        return fileName in activeLocalEdits ||
+            pendingInkCommits.containsKey(fileName) ||
+            exportingInk.containsKey(fileName) ||
+            openConflicts.containsKey(fileName) ||
+            _rejectedEdits.value.any { it.method == "ink.commit" && it.fileName == fileName } ||
+            hasQueuedInk(fileName)
+    }
+
+    private fun hasQueuedInk(fileName: String): Boolean =
+        synchronized(queueLock) { offlineMutationQueue.any { it.method == "ink.commit" && it.fileName == fileName } }
+
+    /** Latest unconfirmed bytes of [fileName], for when its canvas isn't the one on screen. */
+    private fun unconfirmedInk(fileName: String): String? {
+        val queued = synchronized(queueLock) {
+            offlineMutationQueue.lastOrNull { it.method == "ink.commit" && it.fileName == fileName }
+        }?.paramsJson
+        val json = queued ?: _rejectedEdits.value.lastOrNull {
+            it.method == "ink.commit" && it.fileName == fileName
+        }?.paramsJson
+        return json?.let { runCatching { JSONObject(it).cleanString("svgzBase64") }.getOrNull() }?.takeIf { it.isNotEmpty() }
+            ?: openConflicts[fileName]?.svgzBase64
     }
 
     private fun sendInkCommit(params: JSONObject) {
@@ -1594,7 +1676,7 @@ class EmacsSyncClient(
                 sketchSvgzCache[file] = b64
             }
         }
-        if (!params.has("baseEtag") || params.optString("baseEtag").isEmpty()) {
+        if (params.cleanString("baseEtag").isEmpty()) {
             val etag = synchronized(queueLock) {
                 offlineMutationQueue.firstOrNull {
                     it.method == "ink.commit" && it.fileName == file && it.baseEtag.isNotEmpty()
@@ -1604,47 +1686,135 @@ class EmacsSyncClient(
                 params.put("baseEtag", etag)
             }
         }
+        // Newer ink contains everything a refused commit of the same sketch did.
+        dropRejectedInk(file)
         val paramsJson = params.toString()
-        val commitSeq = recoveryCommitSeq.incrementAndGet()
-        inFlightRecoverySeq[file] = commitSeq
-        markInkInFlight(file, commitSeq)
-        writeRecovery(file, paramsJson)
-        val sent = sendRpc(
-            method = "ink.commit",
-            params = params,
-            queueIfOffline = true,
-            preSerializedParams = paramsJson,
-            onRpcError = { _, _ ->
-                unmarkInkInFlight(file, commitSeq)
-            }
-        ) { result ->
-            unmarkInkInFlight(file, commitSeq)
-            onInkCommitResult(file, result, commitSeq)
-        }
-        if (!sent) {
-            unmarkInkInFlight(file, commitSeq)
+        // Both under one lock, so confirming an older commit can't delete this one's recovery file.
+        synchronized(recoveryFileLock) {
+            writeRecovery(file, paramsJson)
+            enqueueMutation("ink.commit", params, paramsJson)
         }
     }
 
-    private fun onInkCommitResult(file: String, result: JSONObject, commitSeq: Long? = null) {
-        val shouldClear = if (commitSeq != null) {
-            inFlightRecoverySeq.remove(file, commitSeq)
-        } else {
-            inFlightRecoverySeq.remove(file)
-            true
-        }
-        if (shouldClear && inFlightInkCommits[file]?.isNotEmpty() != true) {
-            clearRecovery(file)
-        }
-        val etag = result.optString("etag", "").takeIf { it != "null" }.orEmpty()
+    private fun onInkCommitResult(item: QueuedMutation, result: JSONObject, sentConflictFile: Boolean) {
+        val file = item.fileName
+        val etag = result.cleanString("etag")
         if (result.optBoolean("conflict", false)) {
-            _conflictedFiles.update { it + file }
-        } else {
-            _conflictedFiles.update { it - file }
+            val bytes = runCatching { JSONObject(item.paramsJson).cleanString("svgzBase64") }.getOrDefault("")
+            openConflicts[file] = OpenConflict(result.cleanString("savedPath").substringAfterLast('/'), bytes)
+            setConflicted(file, true)
+        } else if (sentConflictFile) {
+            openConflicts.remove(file)
+            // An older plugin ignores `conflictFile`, and its conflict copy is still there to review.
+            if ("ink.commit.conflictFile" in _serverCapabilities.value) setConflicted(file, false)
         }
-        if (etag.isNotEmpty()) {
+        // In a conflict the etag is that of Emacs's version, which this ink isn't based on. Adopting it would let
+        // ink still queued after a restart overwrite that version.
+        if (etag.isNotEmpty() && !result.optBoolean("conflict", false)) {
+            rebaseQueuedInk(item, etag)
             knownEtags[file] = etag
             persistKnownEtagsToDisk()
+        }
+    }
+
+    /** Commits queued behind the [confirmed] one build on the version it just produced. */
+    private fun rebaseQueuedInk(confirmed: QueuedMutation, etag: String) {
+        fun follows(it: QueuedMutation) = it.method == "ink.commit" && it.fileName == confirmed.fileName &&
+            it.mutationId != confirmed.mutationId
+        synchronized(queueLock) {
+            if (offlineMutationQueue.none { follows(it) }) return
+            val rebased = offlineMutationQueue.map { item ->
+                if (follows(item)) {
+                    val json = runCatching { JSONObject(item.paramsJson).put("baseEtag", etag).toString() }
+                    item.copy(baseEtag = etag, paramsJson = json.getOrDefault(item.paramsJson))
+                } else {
+                    item
+                }
+            }
+            offlineMutationQueue.clear()
+            offlineMutationQueue.addAll(rebased)
+        }
+        persistOfflineQueueToDisk()
+    }
+
+    // --- Edits Emacs refused: kept until the user retries or discards them ---
+    private val _rejectedEdits = MutableStateFlow<List<RejectedEdit>>(emptyList())
+    val rejectedEdits: StateFlow<List<RejectedEdit>> = _rejectedEdits
+
+    fun retryRejectedEdits() {
+        val edits = _rejectedEdits.getAndUpdate { emptyList() }
+        for (edit in edits) {
+            if (edit.method == "ink.commit" && hasQueuedInk(edit.fileName)) continue
+            runCatching { enqueueMutation(edit.method, JSONObject(edit.paramsJson)) }
+        }
+        persistRejectedEdits()
+    }
+
+    fun discardRejectedEdits() {
+        val edits = _rejectedEdits.getAndUpdate { emptyList() }
+        persistRejectedEdits()
+        edits.filter { it.method == "ink.commit" }.forEach { clearRecovery(it.fileName) }
+        _activeSnapshot.value?.nodeId?.takeIf { it.isNotEmpty() && isConnected() }?.let { fetchNode(it) }
+    }
+
+    private fun dropRejectedInk(fileName: String) {
+        val before = _rejectedEdits.getAndUpdate { list ->
+            list.filterNot { it.method == "ink.commit" && it.fileName == fileName }
+        }
+        if (before.size != _rejectedEdits.value.size) persistRejectedEdits()
+    }
+
+    private fun persistRejectedEdits() = persistKv(KEY_REJECTED_EDITS) {
+        JSONArray().apply {
+            for (e in _rejectedEdits.value) {
+                put(
+                    JSONObject().put("method", e.method).put("params", e.paramsJson)
+                        .put("fileName", e.fileName).put("message", e.message)
+                )
+            }
+        }.toString()
+    }
+
+    private fun setConflicted(fileName: String, conflicted: Boolean) {
+        val before = _conflictedFiles.getAndUpdate { if (conflicted) it + fileName else it - fileName }
+        if ((fileName in before) != conflicted) {
+            persistKv(KEY_CONFLICTED_FILES) {
+                JSONObject().apply {
+                    for (f in _conflictedFiles.value) put(f, conflictNodeIds[f].orEmpty())
+                }.toString()
+            }
+        }
+    }
+
+    private val kvPersistLock = Any()
+
+    /** Saves the value [current] has when the write runs, so overlapping saves end with the latest one. */
+    private fun persistKv(key: String, current: () -> String) {
+        val db = store ?: return
+        scope.launch(Dispatchers.IO) {
+            cacheLoaded.await()
+            synchronized(kvPersistLock) {
+                runCatching { db.putKv(key, current()) }
+                    .onFailure { AppLogger.e("SyncClient", "Failed to save $key", it) }
+            }
+        }
+    }
+
+    private fun loadRejectedAndConflicts(db: OfflinePersistence) {
+        db.getKv(KEY_REJECTED_EDITS)?.let { raw ->
+            val arr = JSONArray(raw)
+            val saved = (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                RejectedEdit(o.getString("method"), o.getString("params"), o.optString("fileName"), o.optString("message"))
+            }
+            _rejectedEdits.update { saved + it }
+        }
+        db.getKv(KEY_CONFLICTED_FILES)?.let { raw ->
+            val o = JSONObject(raw)
+            for (f in o.keys()) {
+                o.optString(f).takeIf { it.isNotEmpty() }?.let { conflictNodeIds.putIfAbsent(f, it) }
+                _conflictedFiles.update { it + f }
+            }
         }
     }
 
@@ -1672,13 +1842,9 @@ class EmacsSyncClient(
     }
 
     private fun clearRecovery(fileName: String) {
-        recoveryJobs.remove(fileName)?.cancel()
         scope.launch(Dispatchers.IO) {
             synchronized(recoveryFileLock) {
-                if (inFlightRecoverySeq.containsKey(fileName)) return@synchronized
-                if (synchronized(queueLock) { offlineMutationQueue.any { it.method == "ink.commit" && it.fileName == fileName } }) {
-                    return@synchronized
-                }
+                if (hasQueuedInk(fileName)) return@synchronized
                 runCatching { recoveryFile(fileName)?.delete() }
             }
         }
@@ -1695,8 +1861,12 @@ class EmacsSyncClient(
             val res = runCatching {
                 val text = f.readText(Charsets.UTF_8)
                 val params = JSONObject(text)
-                synchronized(queueLock) {
-                    enqueueEntryLocked("ink.commit", params, text)
+                val file = params.cleanString("fileName")
+                // Usually the queue already holds these very bytes; a refused commit waits for the user.
+                if (unconfirmedInk(file) != params.cleanString("svgzBase64")) {
+                    synchronized(queueLock) {
+                        enqueueEntryLocked("ink.commit", params, text)
+                    }
                 }
                 AppLogger.i("SyncClient", "Recovered unsaved sketch ${params.optString("fileName")} after restart")
             }
@@ -1707,7 +1877,7 @@ class EmacsSyncClient(
             }
         }
         if (recoveredFiles.isNotEmpty()) {
-            _pendingOfflineCount.value = synchronized(queueLock) { offlineMutationQueue.size }
+            synchronized(queueLock) { updateQueueCountLocked() }
             if (persistOfflineQueueToDiskSync()) {
                 recoveredFiles.forEach { runCatching { it.delete() } }
             }
@@ -1716,7 +1886,8 @@ class EmacsSyncClient(
     }
 
     fun clearConflict(fileName: String) {
-        _conflictedFiles.update { it - fileName }
+        openConflicts.remove(fileName)
+        setConflicted(fileName, false)
     }
 
     /** Both versions of a conflicted sketch: what Emacs has on disk and the tablet's conflict copy. */
@@ -1741,7 +1912,15 @@ class EmacsSyncClient(
     fun fetchConflictInfo(fileName: String, onResult: (SketchConflict?, String?) -> Unit) {
         val nodeId = conflictNodeId(fileName)
         val params = JSONObject().put("fileName", fileName).apply { nodeId?.let { put("nodeId", it) } }
-        val sent = sendRpc("ink.conflictInfo", params, onError = { msg -> onResult(null, msg) }) { r ->
+        val sent = sendRpc(
+            "ink.conflictInfo",
+            params,
+            onError = { msg ->
+                // Resolved from another device: nothing left to review.
+                if (msg.startsWith("No conflict copy")) clearConflict(fileName)
+                onResult(null, msg)
+            }
+        ) { r ->
             onResult(
                 SketchConflict(
                     fileName = fileName,
@@ -1768,14 +1947,18 @@ class EmacsSyncClient(
         mergedSvgzBase64: String? = null,
         onDone: (String?) -> Unit
     ) {
+        if (!isConnected()) {
+            onDone("Not connected to Emacs")
+            return
+        }
         val file = conflict.fileName
         commitDebounceJobs.remove(file)?.cancel()
-        pendingInkCommits.remove(file)?.let { abandoned -> runCatching { abandoned.exportSvgzBase64Provider(false) } }
-        inFlightRecoverySeq.remove(file)
-        inFlightInkCommits.remove(file)
+        dropPendingInk(file)
+        openConflicts.remove(file)
+        dropRejectedInk(file)
         synchronized(queueLock) {
             offlineMutationQueue.removeAll { it.method == "ink.commit" && it.fileName == file }
-            _pendingOfflineCount.value = offlineMutationQueue.size
+            updateQueueCountLocked()
         }
         persistOfflineQueueToDisk()
         clearRecovery(file)
@@ -1798,7 +1981,7 @@ class EmacsSyncClient(
                 _sketchReloads.tryEmit(file to b64)
             }
             if (r.optInt("remainingConflicts", 0) == 0) {
-                _conflictedFiles.update { it - file }
+                setConflicted(file, false)
                 conflictNodeIds.remove(file)
             }
             if (conflict.nodeId.isNotEmpty()) fetchNode(conflict.nodeId)
@@ -1819,6 +2002,8 @@ class EmacsSyncClient(
     fun revertSketch(nodeId: String, fileName: String, snapshot: String, onResult: (String) -> Unit) {
         val p = JSONObject().put("nodeId", nodeId).put("fileName", fileName).put("snapshot", snapshot)
         sendRpc("ink.revert", p) { r ->
+            // The canvas now shows the Emacs version again; any conflict copy stays there to review.
+            openConflicts.remove(fileName)
             r.optString("etag").takeIf { it.isNotEmpty() && it != "null" }?.let {
                 knownEtags[fileName] = it
                 persistKnownEtagsToDisk()
@@ -1844,22 +2029,23 @@ class EmacsSyncClient(
             st == ConnectionState.CONNECTING
     }
 
-    /** Must be called while holding [queueLock]. Preserves original `baseEtag` across coalesced `ink.commit`s. */
+    /** Must be called while holding [queueLock]. Never merges into an entry already [QueuedMutation.sent]. Preserves original `baseEtag` across coalesced `ink.commit`s. */
     private fun enqueueEntryLocked(
         method: String,
         params: JSONObject,
-        preSerializedParams: String? = null
+        preSerializedParams: String? = null,
+        onAck: ((JSONObject) -> Unit)? = null
     ) {
-        val targetNodeId = params.optString("nodeId", "").takeIf { it != "null" }.orEmpty()
-        val targetFileName = params.optString("fileName", "").takeIf { it != "null" }.orEmpty()
-        val targetKey = params.optString("key", "").takeIf { it != "null" }.orEmpty()
+        val targetNodeId = params.cleanString("nodeId")
+        val targetFileName = params.cleanString("fileName")
+        val targetKey = params.cleanString("key")
 
         when (method) {
             "ink.commit" -> {
                 if (targetFileName.isNotEmpty()) {
                     var preservedBaseEtag: String? = null
                     offlineMutationQueue.removeAll { existing ->
-                        val sameSketch = existing.method == "ink.commit" &&
+                        val sameSketch = !existing.sent && existing.method == "ink.commit" &&
                             existing.fileName == targetFileName &&
                             (existing.nodeId == targetNodeId || existing.nodeId.isEmpty() || targetNodeId.isEmpty())
                         if (sameSketch && preservedBaseEtag == null && existing.baseEtag.isNotEmpty()) {
@@ -1872,7 +2058,7 @@ class EmacsSyncClient(
                         ?: knownEtags[targetFileName]
                     if (!effectiveEtag.isNullOrEmpty() && params.optString("baseEtag", "") != effectiveEtag) {
                         params.put("baseEtag", effectiveEtag)
-                        offlineMutationQueue.add(queuedMutation(method, params, params.toString()))
+                        offlineMutationQueue.add(queuedMutation(method, params))
                         return
                     }
                 }
@@ -1881,7 +2067,7 @@ class EmacsSyncClient(
                 if (targetNodeId.isNotEmpty()) {
                     var mergedParams: JSONObject? = null
                     offlineMutationQueue.removeAll { item ->
-                        if (item.method != "node.updateHeader" || item.nodeId != targetNodeId) {
+                        if (item.sent || item.method != "node.updateHeader" || item.nodeId != targetNodeId) {
                             return@removeAll false
                         }
                         val p = runCatching { JSONObject(item.paramsJson) }.getOrNull() ?: return@removeAll false
@@ -1902,31 +2088,48 @@ class EmacsSyncClient(
             "node.setProperty" -> {
                 if (targetNodeId.isNotEmpty() && targetKey.isNotEmpty()) {
                     offlineMutationQueue.removeAll {
-                        it.method == "node.setProperty" && it.nodeId == targetNodeId && it.key == targetKey
+                        !it.sent && it.method == "node.setProperty" && it.nodeId == targetNodeId && it.key == targetKey
                     }
                 }
             }
         }
-        offlineMutationQueue.add(queuedMutation(method, params, preSerializedParams ?: params.toString()))
+        offlineMutationQueue.add(queuedMutation(method, params, preSerializedParams, onAck))
     }
 
-    private fun enqueueOfflineMutation(
+    /** Must be called while holding [queueLock]. The entry being sent right now doesn't count as waiting. */
+    private fun updateQueueCountLocked() {
+        _pendingOfflineCount.value = offlineMutationQueue.count { it.mutationId != inFlightMutationId }
+    }
+
+    /**
+     * The one way edits reach Emacs, online or not: they are sent one at a time in the order they were made,
+     * and each stays queued (also on disk) until Emacs confirms it.
+     */
+    private fun enqueueMutation(
         method: String,
         params: JSONObject,
-        preSerializedParams: String? = null
+        preSerializedParams: String? = null,
+        onAck: ((JSONObject) -> Unit)? = null
     ) {
         synchronized(queueLock) {
-            enqueueEntryLocked(method, params, preSerializedParams)
-            _pendingOfflineCount.value = offlineMutationQueue.size
+            enqueueEntryLocked(method, params, preSerializedParams, onAck)
+            updateQueueCountLocked()
         }
         persistOfflineQueueToDisk()
+        if (isConnected()) scope.launch { flushOfflineMutationQueueSuspend() }
+    }
+
+    /** True while edits to [nodeId] whose reply carries the whole node are still unconfirmed. */
+    private fun hasQueuedNodeEdits(nodeId: String): Boolean = synchronized(queueLock) {
+        offlineMutationQueue.any {
+            it.nodeId == nodeId && it.method.startsWith("node.") && it.method != "node.flagFlashcard"
+        }
     }
 
     /** Returns true if the request was written to the socket. */
     private fun sendRpc(
         method: String,
         params: JSONObject,
-        queueIfOffline: Boolean = false,
         preSerializedParams: String? = null,
         allowDuringHandshake: Boolean = false,
         onError: ((String) -> Unit)? = null,
@@ -1935,12 +2138,7 @@ class EmacsSyncClient(
     ): Boolean {
         val ws = webSocket
         val canSendNow = ws != null && (allowDuringHandshake || isConnected())
-        if (!canSendNow) {
-            if (queueIfOffline) {
-                enqueueOfflineMutation(method, params, preSerializedParams)
-            }
-            return false
-        }
+        if (!canSendNow) return false
 
         val id = rpcIdGenerator.getAndIncrement()
         pendingMethods[id] = method
@@ -1972,113 +2170,142 @@ class EmacsSyncClient(
             pendingErrorCallbacks.remove(id)
             pendingMethods.remove(id)
             pendingSentAtMs.remove(id)
-            if (queueIfOffline) enqueueOfflineMutation(method, params, preSerializedParams)
         }
         return sent
     }
 
-    /** Launches durable sequential offline queue replay. */
-    private fun flushOfflineMutationQueue() {
-        scope.launch {
-            flushOfflineMutationQueueSuspend()
-        }
-    }
-
     /**
-     * Replays queued mutations strictly sequentially in causal order and removes each item from
-     * [offlineMutationQueue] + [OfflinePersistence] ONLY after Emacs acknowledges it (or rejects
-     * it with a terminal non-auth JSON-RPC error such as `-32602`). If transport drops mid-replay,
-     * all unacknowledged items remain durably queued for the next reconnect.
+     * Sends queued edits strictly one at a time, in order. An entry leaves [offlineMutationQueue] and
+     * [OfflinePersistence] only when Emacs confirms it, or refuses it, in which case it moves to
+     * [rejectedEdits]. A lost connection or reply leaves it queued; resending is safe because node edits carry
+     * a `mutationId` and an identical sketch is a no-op.
      */
-    private suspend fun flushOfflineMutationQueueSuspend() {
+    private suspend fun flushOfflineMutationQueueSuspend() = withContext(Dispatchers.Default) {
         cacheLoaded.await()
         replayMutex.withLock {
             while (isConnected()) {
-                val item = synchronized(queueLock) { offlineMutationQueue.peek() } ?: break
-                val params = runCatching { JSONObject(item.paramsJson) }.getOrNull()
-                if (params == null) {
+                val item = synchronized(queueLock) {
+                    offlineMutationQueue.peek()?.also {
+                        inFlightMutationId = it.mutationId
+                        updateQueueCountLocked()
+                    }
+                } ?: break
+                val keepGoing = try {
+                    sendQueuedMutation(item)
+                } finally {
                     synchronized(queueLock) {
-                        offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
-                        _pendingOfflineCount.value = offlineMutationQueue.size
-                    }
-                    persistOfflineQueueToDisk()
-                    continue
-                }
-
-                val isInkCommit = item.method == "ink.commit" && item.fileName.isNotEmpty()
-                val replayCommitSeq = if (isInkCommit) recoveryCommitSeq.incrementAndGet() else null
-                if (isInkCommit && replayCommitSeq != null) {
-                    inFlightRecoverySeq[item.fileName] = replayCommitSeq
-                    markInkInFlight(item.fileName, replayCommitSeq)
-                }
-
-                val ackDeferred = CompletableDeferred<ReplayOutcome>()
-                val sent = sendRpc(
-                    method = item.method,
-                    params = params,
-                    queueIfOffline = false,
-                    preSerializedParams = item.paramsJson,
-                    onRpcError = { code, msg ->
-                        if (code == RPC_ERR_DISCONNECTED || code == RPC_ERR_TIMEOUT) {
-                            ackDeferred.complete(ReplayOutcome.TransportDropped)
-                        } else {
-                            ackDeferred.complete(ReplayOutcome.ServerError(code, msg))
-                        }
-                    },
-                    onResult = { result ->
-                        ackDeferred.complete(ReplayOutcome.Acked(result))
-                    }
-                )
-
-                if (!sent) {
-                    if (isInkCommit && replayCommitSeq != null) {
-                        unmarkInkInFlight(item.fileName, replayCommitSeq)
-                    }
-                    break
-                }
-
-                val outcome = ackDeferred.await()
-                if (isInkCommit && replayCommitSeq != null) {
-                    unmarkInkInFlight(item.fileName, replayCommitSeq)
-                }
-
-                when (outcome) {
-                    is ReplayOutcome.Acked -> {
-                        synchronized(queueLock) {
-                            offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
-                            _pendingOfflineCount.value = offlineMutationQueue.size
-                        }
-                        persistOfflineQueueToDisk()
-                        if (isInkCommit) {
-                            onInkCommitResult(item.fileName, outcome.result, replayCommitSeq)
-                        } else if (outcome.result.has("nodeId") && outcome.result.has("header")) {
-                            updateActiveSnapshot(outcome.result)
-                        }
-                    }
-                    is ReplayOutcome.ServerError -> {
-                        if (outcome.code == RPC_ERR_UNAUTHENTICATED) {
-                            // Auth expired/rejected: keep item queued!
-                            break
-                        }
-                        // Terminal server-side rejection (e.g. -32602 invalid params / deleted target):
-                        // drop the poisoned entry so subsequent valid mutations are not blocked forever.
-                        AppLogger.w(
-                            "SyncClient",
-                            "Dropping rejected offline mutation ${item.method} (code=${outcome.code}): ${outcome.message}"
-                        )
-                        synchronized(queueLock) {
-                            offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
-                            _pendingOfflineCount.value = offlineMutationQueue.size
-                        }
-                        persistOfflineQueueToDisk()
-                    }
-                    ReplayOutcome.TransportDropped -> {
-                        // Socket dropped mid-replay: keep item and remaining queue intact!
-                        break
+                        inFlightMutationId = null
+                        updateQueueCountLocked()
                     }
                 }
+                if (!keepGoing) break
             }
         }
+    }
+
+    private fun removeFromQueue(item: QueuedMutation) {
+        synchronized(queueLock) {
+            offlineMutationQueue.removeIf { it.mutationId == item.mutationId }
+            updateQueueCountLocked()
+        }
+        persistOfflineQueueToDisk()
+    }
+
+    private fun markSent(item: QueuedMutation) {
+        synchronized(queueLock) {
+            if (item.sent) return
+            val marked = offlineMutationQueue.map { if (it.mutationId == item.mutationId) it.copy(sent = true) else it }
+            offlineMutationQueue.clear()
+            offlineMutationQueue.addAll(marked)
+        }
+    }
+
+    private fun reject(item: QueuedMutation, message: String) {
+        AppLogger.w("SyncClient", "Emacs refused ${item.method}: $message")
+        val superseded = item.method == "ink.commit" && synchronized(queueLock) {
+            offlineMutationQueue.any {
+                it.method == "ink.commit" && it.fileName == item.fileName && it.mutationId != item.mutationId
+            }
+        }
+        if (!superseded) {
+            _rejectedEdits.update { it + RejectedEdit(item.method, item.paramsJson, item.fileName, message) }
+            persistRejectedEdits()
+        }
+        removeFromQueue(item)
+    }
+
+    /** Sends [item] and handles the reply. Returns false if the rest of the queue has to wait for a reconnect. */
+    private suspend fun sendQueuedMutation(item: QueuedMutation): Boolean {
+        val params = runCatching { JSONObject(item.paramsJson) }.getOrNull()
+        if (params == null) {
+            removeFromQueue(item)
+            return true
+        }
+        val isInkCommit = item.method == "ink.commit" && item.fileName.isNotEmpty()
+        val conflictFile = if (isInkCommit) openConflicts[item.fileName]?.conflictFile.orEmpty() else ""
+        val json = if (isInkCommit) {
+            params.put("strictEtag", true)
+            if (conflictFile.isNotEmpty()) params.put("conflictFile", conflictFile)
+            params.toString()
+        } else {
+            item.paramsJson
+        }
+        if (json.length > MAX_RPC_CHARS) {
+            reject(item, "Too large to send (${json.length / 1_000_000} MB)")
+            return true
+        }
+
+        markSent(item)
+        val ack = CompletableDeferred<ReplayOutcome>()
+        val sent = sendRpc(
+            method = item.method,
+            params = params,
+            preSerializedParams = json,
+            onRpcError = { code, msg ->
+                if (code == RPC_ERR_DISCONNECTED || code == RPC_ERR_TIMEOUT) {
+                    ack.complete(ReplayOutcome.TransportDropped)
+                } else {
+                    ack.complete(ReplayOutcome.ServerError(code, msg))
+                }
+            },
+            onResult = { result -> ack.complete(ReplayOutcome.Acked(result)) }
+        )
+        if (!sent) return false
+
+        when (val outcome = ack.await()) {
+            is ReplayOutcome.Acked -> {
+                if (isInkCommit) {
+                    // Learn the new etag before the entry goes, so no snapshot slips in between.
+                    onInkCommitResult(item, outcome.result, conflictFile.isNotEmpty())
+                    removeFromQueue(item)
+                    clearRecovery(item.fileName)
+                } else {
+                    removeFromQueue(item)
+                    applyMutationResult(item, outcome.result)
+                }
+                item.onAck?.let { cb -> runCatching { cb(outcome.result) } }
+            }
+            is ReplayOutcome.ServerError -> {
+                if (outcome.code == RPC_ERR_UNAUTHENTICATED) return false
+                reject(item, outcome.message)
+                // Show what Emacs really has, not the edit it refused.
+                if (!isInkCommit) {
+                    _activeSnapshot.value?.nodeId?.takeIf { it.isNotEmpty() }?.let { fetchNode(it) }
+                }
+            }
+            // Still connected means the reply is only late, e.g. Emacs is waiting at a prompt.
+            ReplayOutcome.TransportDropped -> if (isConnected()) delay(RESEND_DELAY_MS)
+        }
+        return true
+    }
+
+    /** Shows the node an edit returned, unless the user has moved on or later edits to it are still queued. */
+    private fun applyMutationResult(item: QueuedMutation, result: JSONObject) {
+        if (!result.has("nodeId") || !result.has("header")) return
+        val shown = _activeSnapshot.value?.nodeId
+        val relevant = item.method == "node.create" || shown == null ||
+            shown == item.nodeId || shown == result.optString("nodeId")
+        if (relevant && !hasQueuedNodeEdits(item.nodeId)) updateActiveSnapshot(result)
     }
 
     private fun mutateActiveSnapshotOptimistically(
@@ -2101,6 +2328,7 @@ class EmacsSyncClient(
         val prev = _activeSnapshot.value
         var etagsDirtied = false
         val parsed = OrgWireCodec.parseSnapshot(obj) { fileName, blockEtag, svgzBase64 ->
+            if (fileName in activeLocalEdits) missedUpdates.add(fileName)
             if (!svgzBase64.isNullOrEmpty() && !hasLocalPendingInk(fileName)) {
                 synchronized(sketchSvgzCacheLock) {
                     sketchSvgzCache[fileName] = svgzBase64
@@ -2164,14 +2392,13 @@ class EmacsSyncClient(
             val rebound = offlineMutationQueue.map { item ->
                 if (item.nodeId == oldId && item.fileName in moved) {
                     val params = runCatching { JSONObject(item.paramsJson).put("nodeId", newId) }.getOrNull()
-                    if (params != null) queuedMutation(item.method, params) else item
+                    if (params != null) item.copy(nodeId = newId, paramsJson = params.toString()) else item
                 } else {
                     item
                 }
             }
             offlineMutationQueue.clear()
             offlineMutationQueue.addAll(rebound)
-            _pendingOfflineCount.value = offlineMutationQueue.size
         }
         persistOfflineQueueToDisk()
     }
@@ -2181,7 +2408,7 @@ class EmacsSyncClient(
      * dimensions so an echoed/pushed snapshot from Emacs never clobbers local tablet ink.
      */
     private fun preservePendingInk(snap: OrgNodeSnapshot): OrgNodeSnapshot {
-        val cur = _activeSnapshot.value?.takeIf { it.nodeId == snap.nodeId } ?: return snap
+        val cur = _activeSnapshot.value?.takeIf { it.nodeId == snap.nodeId } ?: return withUnconfirmedInk(snap)
         val localPendingBlocks = cur.blocks.filterIsInstance<OrgBlock.InkCanvasBlock>()
             .filter { hasLocalPendingInk(it.fileName) }
             .associateBy { it.fileName }
@@ -2213,6 +2440,15 @@ class EmacsSyncClient(
         } + missingQueuedBlocks
         return snap.copy(blocks = mergedBlocks)
     }
+
+    /** Coming back to a node whose ink Emacs hasn't confirmed yet: show that ink, not the older version. */
+    private fun withUnconfirmedInk(snap: OrgNodeSnapshot): OrgNodeSnapshot =
+        snap.copy(
+            blocks = snap.blocks.map { blk ->
+                val mine = (blk as? OrgBlock.InkCanvasBlock)?.let { unconfirmedInk(it.fileName) }
+                if (mine != null) (blk as OrgBlock.InkCanvasBlock).copy(svgzBase64 = mine) else blk
+            }
+        )
 
     /**
      * Persists [snapshot] to [OfflinePersistence] (coalescing rapid bursts on `Dispatchers.IO` and
@@ -2417,23 +2653,27 @@ class EmacsSyncClient(
                             for ((method, paramsJson) in persistedEntries) {
                                 val parsedParams = runCatching { JSONObject(paramsJson) }.getOrNull()
                                 if (parsedParams != null) {
-                                    enqueueEntryLocked(method, parsedParams, paramsJson)
-                                } else {
-                                    offlineMutationQueue.add(QueuedMutation(method = method, paramsJson = paramsJson))
+                                    // Emacs may have applied any of these, so none may be merged away.
+                                    offlineMutationQueue.add(
+                                        queuedMutation(method, parsedParams, paramsJson).copy(sent = true)
+                                    )
                                 }
                             }
                             for (early in earlyInMemory) {
                                 val parsedParams = runCatching { JSONObject(early.paramsJson) }.getOrNull()
                                 if (parsedParams != null) {
-                                    enqueueEntryLocked(early.method, parsedParams, early.paramsJson)
+                                    enqueueEntryLocked(early.method, parsedParams, early.paramsJson, early.onAck)
                                 } else {
                                     offlineMutationQueue.add(early)
                                 }
                             }
-                            _pendingOfflineCount.value = offlineMutationQueue.size
+                            updateQueueCountLocked()
                         }
                     }
                 }.onFailure { AppLogger.e("SyncClient", "Failed to load offline mutation queue", it) }
+
+                runCatching { loadRejectedAndConflicts(db) }
+                    .onFailure { AppLogger.e("SyncClient", "Failed to load refused edits", it) }
 
                 runCatching {
                     restoreRecoverySnapshots()
@@ -2482,11 +2722,9 @@ class EmacsSyncClient(
                 return
             }
 
-            // Re-fetch the node after a failed mutation to resync the UI; never after a failed read
-            // (that would loop on a missing node) or a streaming ink call.
-            val isMutation = failedMethod != null && failedMethod.startsWith("node.") &&
-                failedMethod != "node.get" && failedMethod != "node.list"
-            if (isMutation) {
+            // Resync the UI after a failed action. Queued edits do this themselves, and a failed read
+            // must not (it would loop on a missing node).
+            if (failedMethod in setOf("node.executeCodeBlock", "node.clockIn", "node.clockOut")) {
                 _activeSnapshot.value?.nodeId?.let { nid ->
                     if (nid.isNotEmpty()) {
                         fetchNode(nid)

@@ -365,7 +365,9 @@ class WriteCanvasBlockView(
     var onViewportChanged: ((zoomScale: Float, canUndo: Boolean, canRedo: Boolean, pageSetup: WritePageSetupState) -> Unit)? = null,
     var onCanvasActivated: (() -> Unit)? = null,
     var onFlushPendingChanges: ((width: Int, height: Int, svgzBase64: String) -> Unit)? = null,
-    var onLaserPoint: ((x: Float, y: Float) -> Unit)? = null
+    var onLaserPoint: ((x: Float, y: Float) -> Unit)? = null,
+    /** The pen, eraser or a selection drag went down (true) or up (false); the sketch must not be replaced meanwhile. */
+    var onEditGesture: ((active: Boolean) -> Unit)? = null
 ) : View(context) {
 
     companion object {
@@ -476,6 +478,7 @@ class WriteCanvasBlockView(
                 endEraserUndoGroupIfNeeded()
             }
             applyDeferredOnyxSync()
+            syncEditGesture()
         }
     }
 
@@ -497,6 +500,7 @@ class WriteCanvasBlockView(
             timestampMs: Long
         ) {
             isOnyxRawStrokeInProgress = true
+            syncEditGesture()
             onCanvasActivated?.invoke()
             val snappedX = snapX(screenToCanvasX(screenX))
             val snappedY = snapY(screenToCanvasY(screenY))
@@ -571,10 +575,12 @@ class WriteCanvasBlockView(
             finalizeActiveNativeStroke()
             OnyxEInkBridge.requestCleanRefresh(this@WriteCanvasBlockView)
             applyDeferredOnyxSync()
+            syncEditGesture()
         }
 
         override fun onRawEraseBegin(screenX: Float, screenY: Float, timestampMs: Long) {
             isOnyxRawEraseInProgress = true
+            syncEditGesture()
             OnyxEInkBridge.enterFastPanMode(this@WriteCanvasBlockView)
             onCanvasActivated?.invoke()
             val cx = screenToCanvasX(screenX)
@@ -658,6 +664,7 @@ class WriteCanvasBlockView(
                 onStrokeCommitted("<erase/>", canvasWidthPx, canvasHeightPx, createDeferredSvgzExporter())
             }
             applyDeferredOnyxSync()
+            syncEditGesture()
         }
     }
 
@@ -952,6 +959,29 @@ class WriteCanvasBlockView(
                     activeLiveStrokePath = reusableLiveStrokePath
                 }
                 invalidate()
+            }
+        }
+    }
+
+    private var reportedEditGesture = false
+
+    /** A version that arrived while the pen was down; loaded once it lifts, unless the gesture drew something. */
+    private var deferredLoad: Pair<String, ((Boolean) -> Unit)?>? = null
+
+    private fun isEditGestureActive(): Boolean =
+        isNativeStrokeActive || inEraserUndoGroup || isOnyxRawStrokeInProgress || isOnyxRawEraseInProgress ||
+            activeSelTransform != SelectionTransformInteraction.NONE
+
+    /** Reports gesture changes to [onEditGesture]. Runs after the gesture's own commit has been scheduled. */
+    private fun syncEditGesture() {
+        val active = isEditGestureActive()
+        if (active == reportedEditGesture) return
+        reportedEditGesture = active
+        onEditGesture?.invoke(active)
+        if (!active) {
+            deferredLoad?.let { (base64, onLoaded) ->
+                deferredLoad = null
+                if (hasUncommittedChanges) onLoaded?.invoke(false) else loadFromBase64Svgz(base64, onLoaded)
             }
         }
     }
@@ -1598,6 +1628,10 @@ class WriteCanvasBlockView(
             }
             return
         }
+        if (isEditGestureActive() || adoptedPeer?.isEditGestureActive() == true) {
+            deferredLoad = base64 to onLoaded
+            return
+        }
         synchronized(nativeLock) {
             loadingSvgzBase64 = base64
             cachedDetachedSvgzBase64 = base64
@@ -1612,7 +1646,9 @@ class WriteCanvasBlockView(
             // Decode outside nativeLock so the main thread isn't blocked on base64 work.
             val decoded = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull()
             val loaded = synchronized(nativeLock) {
-                if (decoded == null || nativeHandle == 0L || cachedDetachedSvgzBase64 != base64) {
+                // A stroke begun since the request would be wiped by the load; its commit settles the versions.
+                val drawnMeanwhile = hasUncommittedChanges || isNativeStrokeActive || inEraserUndoGroup
+                if (decoded == null || nativeHandle == 0L || cachedDetachedSvgzBase64 != base64 || drawnMeanwhile) {
                     if (loadingSvgzBase64 == base64) loadingSvgzBase64 = null
                     adoptedPeer?.let { peer ->
                         if (peer.loadingSvgzBase64 == base64) peer.loadingSvgzBase64 = null
@@ -2642,7 +2678,14 @@ class WriteCanvasBlockView(
         return SelectionTransformInteraction.NONE
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    override fun onTouchEvent(event: MotionEvent): Boolean =
+        try {
+            handleTouchEvent(event)
+        } finally {
+            syncEditGesture()
+        }
+
+    private fun handleTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             onCanvasActivated?.invoke()
             multiFingerMaxPointers = 1
@@ -4026,6 +4069,10 @@ class WriteCanvasBlockView(
                 activeLiveStrokePath = null
             }
         }
+        activeSelTransform = SelectionTransformInteraction.NONE
+        // With no session left the newest version is loaded on reattach, so nothing is loaded here.
+        deferredLoad = null
+        syncEditGesture()
         if (flushHandle != 0L && flushCb != null) {
             val cb = flushCb
             exportExecutor.execute {

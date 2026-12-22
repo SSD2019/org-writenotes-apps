@@ -47,6 +47,7 @@ class TabletUiState(private val syncClient: EmacsSyncClient) {
     var showPairingDialog by mutableStateOf(false)
     var showCommandPalette by mutableStateOf(false)
     var showConflictDialog by mutableStateOf(false)
+    var showRejectedEdits by mutableStateOf(false)
     var isDrawerOpen by mutableStateOf(false)
     var isPinnedLandscape by mutableStateOf(true)
     var isPinnedPortrait by mutableStateOf(false)

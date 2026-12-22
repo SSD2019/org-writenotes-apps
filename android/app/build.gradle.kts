@@ -85,6 +85,7 @@ dependencies {
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
     // QR scanner for the Emacs pairing payload (camera + ZXing decoder).
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    testImplementation("org.json:json:20231013")
     testImplementation("junit:junit:4.13.2")
 }
 

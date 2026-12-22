@@ -54,6 +54,7 @@ fun OrgWriteNotesTabletScreen(
     val activeSnapshot by syncClient.activeSnapshot.collectAsState()
     val remoteZoomedTarget by syncClient.zoomedInkBlockTarget.collectAsState()
     val conflictedFiles by syncClient.conflictedFiles.collectAsState()
+    val rejectedEdits by syncClient.rejectedEdits.collectAsState()
 
     val ui = remember(syncClient) { TabletUiState(syncClient) }
     val toolState = rememberStylusToolState()
@@ -193,6 +194,7 @@ fun OrgWriteNotesTabletScreen(
                         ui = ui,
                         connectionState = connectionState,
                         conflictCount = conflictedFiles.size,
+                        rejectedCount = rejectedEdits.size,
                         onExitFocus = toggleFocusMode
                     )
                 } else if (isPinned) {
@@ -352,6 +354,15 @@ fun OrgWriteNotesTabletScreen(
         )
     }
 
+    if (ui.showRejectedEdits && rejectedEdits.isNotEmpty()) {
+        RejectedEditsDialog(
+            edits = rejectedEdits,
+            onRetry = { syncClient.retryRejectedEdits() },
+            onDiscard = { syncClient.discardRejectedEdits() },
+            onDismiss = { ui.showRejectedEdits = false }
+        )
+    }
+
     if (ui.showCommandPalette) {
         val summaries by syncClient.nodeSummaries.collectAsState()
         val bufferOutline by syncClient.bufferOutline.collectAsState()
@@ -376,6 +387,9 @@ fun OrgWriteNotesTabletScreen(
             add(PaletteAction(if (leftHanded) "Right-handed layout" else "Left-handed layout") { UiPrefs.setLeftHanded(context, !leftHanded) })
             if (conflictedFiles.isNotEmpty()) {
                 add(PaletteAction("Resolve sketch conflicts (${conflictedFiles.size})") { ui.showConflictDialog = true })
+            }
+            if (rejectedEdits.isNotEmpty()) {
+                add(PaletteAction("Review edits Emacs refused (${rejectedEdits.size})") { ui.showRejectedEdits = true })
             }
             add(PaletteAction("Pair / connect to Emacs", "C-c w q") { ui.showPairingDialog = true })
             add(PaletteAction("Reconnect over ADB USB") { syncClient.connectAdbUsb() })
@@ -501,6 +515,7 @@ private fun ScopedSidebarHost(
     val searchNodes by syncClient.searchNodes.collectAsState()
     val galleryItems by syncClient.galleryItems.collectAsState()
     val pendingOfflineCount by syncClient.pendingOfflineCount.collectAsState()
+    val rejectedEdits by syncClient.rejectedEdits.collectAsState()
 
     val activeTab = ui.activeTab
     val searchQuery = ui.searchQuery
@@ -555,6 +570,11 @@ private fun ScopedSidebarHost(
         onOpenConflicts = {
             if (!docked) ui.isDrawerOpen = false
             ui.showConflictDialog = true
+        },
+        rejectedCount = rejectedEdits.size,
+        onOpenRejectedEdits = {
+            if (!docked) ui.isDrawerOpen = false
+            ui.showRejectedEdits = true
         },
         isPinned = docked,
         onTogglePin = {

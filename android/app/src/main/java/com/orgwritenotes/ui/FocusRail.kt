@@ -44,6 +44,7 @@ internal fun FocusRail(
     ui: TabletUiState,
     connectionState: ConnectionState,
     conflictCount: Int = 0,
+    rejectedCount: Int = 0,
     onExitFocus: () -> Unit
 ) {
     val isEInk = OnyxEInkBridge.isEInkDevice
@@ -74,6 +75,14 @@ internal fun FocusRail(
         RailButton(label = "＋", description = "New heading", onClick = { ui.showNewNodeDialog = true })
         if (conflictCount > 0) {
             RailButton(label = "⚠$conflictCount", description = "Resolve $conflictCount sketch conflicts", selected = true, onClick = { ui.showConflictDialog = true })
+        }
+        if (rejectedCount > 0) {
+            RailButton(
+                label = "✗$rejectedCount",
+                description = "Review $rejectedCount edits refused by Emacs",
+                selected = true,
+                onClick = { ui.showRejectedEdits = true }
+            )
         }
         Spacer(modifier = Modifier.weight(1f))
         Box(
