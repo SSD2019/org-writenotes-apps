@@ -21,20 +21,32 @@ sealed interface Reply {
 
     /** Drops the connection without answering. */
     object Close : Reply
+
+    /** Never answers, like an Emacs that is busy. */
+    object Silence : Reply
+
+    /** Sends a WebSocket close frame but leaves the TCP connection open. */
+    object CloseFrame : Reply
 }
 
 /** A minimal WebSocket JSON-RPC server; [reply] gets the method, its params and the connection number. */
-class FakeEmacs(private val reply: (String, JSONObject, Int) -> Reply) : AutoCloseable {
+class FakeEmacs(
+    /** The first this many connections are accepted but get no WebSocket handshake. */
+    private val stalledConnections: Int = 0,
+    private val reply: (String, JSONObject, Int) -> Reply
+) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int get() = server.localPort
+
+    @Volatile var connections = 0
+        private set
     val requests = CopyOnWriteArrayList<Pair<String, JSONObject>>()
 
     init {
         thread(isDaemon = true) {
-            var count = 0
             while (true) {
                 val socket = runCatching { server.accept() }.getOrNull() ?: break
-                val number = ++count
+                val number = ++connections
                 thread(isDaemon = true) { socket.use { runCatching { serve(it, number) } } }
             }
         }
@@ -47,6 +59,10 @@ class FakeEmacs(private val reply: (String, JSONObject, Int) -> Reply) : AutoClo
     private fun serve(socket: Socket, connection: Int) {
         val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
         val output = socket.getOutputStream()
+        if (connection <= stalledConnections) {
+            while (input.read() >= 0) Unit
+            return
+        }
         handshake(input, output)
         while (true) {
             val text = readTextFrame(input) ?: continue
@@ -59,6 +75,12 @@ class FakeEmacs(private val reply: (String, JSONObject, Int) -> Reply) : AutoClo
                 is Reply.Result -> response.put("result", r.json)
                 is Reply.Error -> response.put("error", JSONObject().put("code", r.code).put("message", r.message))
                 Reply.Close -> return
+                Reply.Silence -> continue
+                Reply.CloseFrame -> {
+                    output.write(byteArrayOf(0x88.toByte(), 2, 3, 0xE8.toByte()))
+                    output.flush()
+                    continue
+                }
             }
             writeTextFrame(output, response.toString())
         }

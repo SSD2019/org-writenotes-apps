@@ -129,7 +129,8 @@ private sealed class ReplayOutcome {
  */
 class EmacsSyncClient(
     private val scope: CoroutineScope,
-    context: Context? = null
+    context: Context? = null,
+    private val handshakeTimeoutMs: Long = HANDSHAKE_TIMEOUT_MS
 ) {
     private val appContext: Context? = context?.let { runCatching { it.applicationContext }.getOrDefault(it) }
     private val cacheDir: File? = appContext?.filesDir?.let { File(it, "org_writenotes_cache").apply { mkdirs() } }
@@ -206,6 +207,12 @@ class EmacsSyncClient(
         const val LARGE_SKETCH_BASE64_CHARS = 1_500_000
         private const val MAX_SKETCH_LRU_ENTRIES = 32
         private const val RPC_TIMEOUT_MS = 60_000L
+
+        /** Longest a connection attempt may take, from opening the socket to Emacs's reply to `session.hello`. */
+        const val HANDSHAKE_TIMEOUT_MS = 15_000L
+
+        /** An attempt older than this is started over when the app or the network comes back. */
+        private const val STALE_ATTEMPT_MS = 3_000L
         private const val RPC_REAPER_POLL_MS = 5_000L
         private const val RPC_ERR_DISCONNECTED = -1
         private const val RPC_ERR_TIMEOUT = -2
@@ -227,19 +234,52 @@ class EmacsSyncClient(
         set(value) {
             field = value
             if (value) reconnectJob?.cancel()
-            else if (!authFailed && !isConnectedOrConnecting()) scheduleReconnect(immediate = true)
+            else retryNow()
         }
 
     /** D5: set by the activity's network callback; only gates non-ADB (network) connections. */
     @Volatile var networkAvailable: Boolean = true
         set(value) {
             field = value
-            if (value && !reconnectPaused && !authFailed && !isConnectedOrConnecting()) {
-                scheduleReconnect(immediate = true)
-            } else if (!value && lastConnectArgs?.second == false) {
+            if (value) {
+                if (lastConnectArgs?.second == false) retryNow()
+            } else if (lastConnectArgs?.second == false) {
                 reconnectJob?.cancel()
             }
         }
+
+    @Volatile private var attemptStartedAtMs = 0L
+
+    @Volatile private var handshakeTimeoutJob: Job? = null
+
+    private fun monotonicMs() = System.nanoTime() / 1_000_000
+
+    /** Connects right away unless connected, including when the current attempt looks stuck. */
+    private fun retryNow() {
+        if (reconnectPaused || authFailed || isConnected()) return
+        val args = lastConnectArgs ?: return
+        reconnectAttempt = 0
+        if (!isConnectedOrConnecting()) {
+            scheduleReconnect(immediate = true)
+        } else if (monotonicMs() - attemptStartedAtMs >= STALE_ATTEMPT_MS && (args.second || networkAvailable)) {
+            connect(args.first, args.second, args.third)
+        }
+    }
+
+    /** Drops an attempt that failed for a reason that may pass, and keeps trying with backoff. */
+    private fun abandonAttempt(message: String) {
+        AppLogger.w("SyncClient", "Connection attempt abandoned: $message")
+        connectGeneration.incrementAndGet()
+        handshakeTimeoutJob?.cancel()
+        sessionEstablished = false
+        webSocket?.cancel()
+        webSocket = null
+        failPendingRpcs(RPC_ERR_DISCONNECTED, "Disconnected: $message")
+        _lastErrorMessage.value = message
+        _connectionState.value =
+            if (_activeSnapshot.value != null) ConnectionState.OFFLINE_CACHED else ConnectionState.ERROR
+        scheduleReconnect()
+    }
 
     private fun scheduleReconnect(immediate: Boolean = false) {
         val args = lastConnectArgs ?: return
@@ -300,6 +340,7 @@ class EmacsSyncClient(
     fun shutdown() {
         reconnectPaused = true
         reconnectJob?.cancel()
+        handshakeTimeoutJob?.cancel()
         rpcTimeoutReaperJob?.cancel()
         sessionEstablished = false
         // Release the retained native sessions of commits that will never run.
@@ -319,11 +360,7 @@ class EmacsSyncClient(
     }
 
     fun onAppResumed() {
-        val wasPaused = reconnectPaused
-        reconnectPaused = false
-        if (!wasPaused && !authFailed && !isConnectedOrConnecting() && lastConnectArgs != null) {
-            scheduleReconnect(immediate = true)
-        }
+        reconnectPaused = false // also retries
     }
 
     private val _emacsTheme = MutableStateFlow(OrgEmacsTheme())
@@ -491,6 +528,15 @@ class EmacsSyncClient(
         webSocket = null
         failPendingRpcs(RPC_ERR_DISCONNECTED, "Disconnected: reconnecting")
         _connectionState.value = ConnectionState.CONNECTING
+        attemptStartedAtMs = monotonicMs()
+        // OkHttp has no limit of its own here: a busy or suspended Emacs accepts the socket and then stays silent.
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = scope.launch(incomingMessageDispatcher) {
+            delay(handshakeTimeoutMs)
+            if (gen == connectGeneration.get() && !sessionEstablished) {
+                abandonAttempt("Emacs isn't responding. It may be busy; still trying.")
+            }
+        }
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -520,8 +566,12 @@ class EmacsSyncClient(
                             if (code == RPC_ERR_DISCONNECTED) {
                                 return@sendRpc
                             }
-                            // Auth / handshake rejected by Emacs (e.g. -32001 bad/missing token):
-                            // halt rapid auto-reconnect until the user provides new credentials.
+                            // Only a bad or missing token needs the user; any other error may pass.
+                            if (code != RPC_ERR_UNAUTHENTICATED) {
+                                abandonAttempt("Emacs couldn't start the session: $errMsg. Still trying.")
+                                return@sendRpc
+                            }
+                            // Halt auto-reconnect until the user provides new credentials.
                             authFailed = true
                             reconnectJob?.cancel()
                             connectGeneration.incrementAndGet()
@@ -535,6 +585,7 @@ class EmacsSyncClient(
                         if (gen != connectGeneration.get()) return@sendRpc
                         authFailed = false
                         reconnectAttempt = 0
+                        handshakeTimeoutJob?.cancel()
                         sessionEstablished = true
                         _lastErrorMessage.value = null
                         _serverCapabilities.value =
@@ -617,6 +668,11 @@ class EmacsSyncClient(
                         scheduleReconnect()
                     }
                 }
+            }
+
+            /** Emacs is closing; without an answer OkHttp never reports [onClosed]. */
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(1000, null)
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
