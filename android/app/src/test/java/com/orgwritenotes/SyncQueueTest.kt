@@ -56,11 +56,17 @@ class SyncQueueTest {
         body: suspend (EmacsSyncClient, FakeEmacs) -> Unit
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var saved: Reply? = null
         val emacs = FakeEmacs { method, params, connection ->
             when (method) {
                 "session.hello" -> hello()
-                "node.get" -> first
-                else -> reply(method, params, connection)
+                "node.get" -> saved ?: first
+                else -> reply(method, params, connection).also {
+                    // Like the real one, serve the ink it has accepted from then on.
+                    if (method == "ink.commit" && it is Reply.Result && !it.json.optBoolean("conflict")) {
+                        saved = snapshot(ink(params.getString("svgzBase64"), it.json.optString("etag")))
+                    }
+                }
             }
         }
         val client = EmacsSyncClient(scope)
@@ -110,6 +116,8 @@ class SyncQueueTest {
             client.draw("NEW")
             waitFor("the resend") { emacs.commits().size == 2 }
             assertEquals(listOf("NEW", "NEW"), emacs.commits())
+            waitFor("the refresh after it") { emacs.requests.last().first == "node.get" }
+            delay(300)
             assertEquals("NEW", client.shownInk())
         }
 
