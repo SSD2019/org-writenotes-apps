@@ -11,6 +11,13 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+
+// 32-bit targets with 64-bit time_t have no `input_event::time`; <linux/input.h> then maps these names
+// to other fields. Headers older than Linux 4.16 lack them.
+#ifndef input_event_sec
+#define input_event_sec time.tv_sec
+#define input_event_usec time.tv_usec
+#endif
 #endif
 
 namespace orgwritenotes::kindle {
@@ -380,8 +387,8 @@ int ScribeInputManager::pollEvents(std::vector<ScribeInputEvent>& outEvents, int
                 }
             } else if (iev.type == EV_SYN && iev.code == SYN_REPORT && node.dirty) {
                 node.dirty = false;
-                double tsMs = static_cast<double>(iev.time.tv_sec) * 1000.0 +
-                              static_cast<double>(iev.time.tv_usec) / 1000.0;
+                double tsMs = static_cast<double>(iev.input_event_sec) * 1000.0 +
+                              static_cast<double>(iev.input_event_usec) / 1000.0;
 
                 ScribeToolType tool = ScribeToolType::FINGER;
                 if (node.isWacom) {
