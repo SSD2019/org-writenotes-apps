@@ -203,4 +203,3 @@ enum class ChecklistState {
         UNCHECKED -> "unchecked"
     }
 }
-

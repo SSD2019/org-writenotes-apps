@@ -19,4 +19,3 @@ class OnyxEInkBridgeTest {
         assertNotNull(state)
     }
 }
-

@@ -112,7 +112,8 @@ internal fun RadialPenMenuHost(
         RadialItem("Pen", "Pen", dotColor = Color(selectedColor), active = activeMode == StylusToolMode.PEN) { select(StylusToolMode.PEN) },
         RadialItem("Erase", "Eraser", active = isEraser) { select(lastEraserMode) },
         RadialItem("Lasso", "Lasso select", active = isSelect) {
-            select(if (lastSelectMode == StylusToolMode.SELECT_RECT || lastSelectMode == StylusToolMode.SELECT_RULED) lastSelectMode else StylusToolMode.SELECT_LASSO)
+            val keepsLastMode = lastSelectMode == StylusToolMode.SELECT_RECT || lastSelectMode == StylusToolMode.SELECT_RULED
+            select(if (keepsLastMode) lastSelectMode else StylusToolMode.SELECT_LASSO)
         },
         RadialItem("Undo", "Undo", keepOpen = true) { source.performUndo() },
         RadialItem("Redo", "Redo", keepOpen = true) { source.performRedo() }

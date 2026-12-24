@@ -167,4 +167,3 @@ class MainActivity : ComponentActivity() {
         super.onTrimMemory(level)
     }
 }
-

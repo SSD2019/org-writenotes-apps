@@ -25,6 +25,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+private const val BUTTON_DROPOUT_GRACE_MS = 100L
 private const val RADIAL_HOLD_MS = 550L
 private const val RADIAL_HOLD_SLOP_PX = 36f
 
@@ -153,6 +154,7 @@ object WriteNativeBridge {
     external fun nativeLoadSvgz(handle: Long, svgzBytes: ByteArray): Boolean
     external fun nativeExportSvgz(handle: Long): ByteArray?
     external fun nativeRenderToBitmap(handle: Long, bitmap: Bitmap): Boolean
+
     /** D4: renders only the tile whose top-left is page point (originX, originY); tile size = bitmap size. */
     external fun nativeRenderTileToBitmap(handle: Long, bitmap: Bitmap, originX: Float, originY: Float): Boolean
     external fun nativeRenderTileScaled(
@@ -461,6 +463,7 @@ class WriteCanvasBlockView(
     private var onyxRawSession: OnyxEInkBridge.OnyxRawTouchSession? = null
     private var isOnyxRawStrokeInProgress: Boolean = false
     private var isOnyxRawEraseInProgress: Boolean = false
+
     // Tool/state changes arriving mid-stroke must not toggle the pen layer until the SDK reports the end.
     private var onyxSyncDeferred: Boolean = false
     private val onyxDeferredSyncTimeout = Runnable {
@@ -903,10 +906,10 @@ class WriteCanvasBlockView(
     private var eraserCursorY: Float = 0f
     private var eraserCursorRadius: Float = 0f
     private var isHardwareErasingActive: Boolean = false
+
     // Last time the barrel button was seen held (hover or touch); 0 = known released. Bridges single-event
     // dropouts and a first DOWN that arrives before the button bit does.
     private var lastEraserButtonMs: Long = 0L
-    private val BUTTON_DROPOUT_GRACE_MS = 100L
     private var anyErasedInGesture: Boolean = false
     private var inEraserUndoGroup: Boolean = false
     private var isNativeStrokeActive: Boolean = false
@@ -2443,7 +2446,12 @@ class WriteCanvasBlockView(
             if (imgW > 0 && imgH > 0) {
                 // If matchImageDimensions or high-res template image, adapt canvas size so resolution is 1:1
                 val targetW = if (matchImageDimensions) imgW.coerceIn(600, 6000) else maxOf(canvasWidthPx, imgW.coerceAtMost(3840))
-                val targetH = if (matchImageDimensions) imgH.coerceIn(400, 8000) else maxOf(canvasHeightPx, (imgH.toFloat() * (targetW.toFloat() / imgW)).toInt().coerceIn(400, 8000))
+                val targetH = if (matchImageDimensions) {
+                    imgH.coerceIn(400, 8000)
+                } else {
+                    val scaledH = (imgH.toFloat() * (targetW.toFloat() / imgW)).toInt()
+                    maxOf(canvasHeightPx, scaledH.coerceIn(400, 8000))
+                }
                 if (targetW != canvasWidthPx || targetH != canvasHeightPx) {
                     resizeCanvasDimensions(targetW, targetH)
                 }
@@ -2823,15 +2831,15 @@ class WriteCanvasBlockView(
         val buttonState = event.buttonState
         val isStylusButton = (buttonState and (
             MotionEvent.BUTTON_STYLUS_PRIMARY or
-            MotionEvent.BUTTON_SECONDARY or
-            MotionEvent.BUTTON_STYLUS_SECONDARY or
-            MotionEvent.BUTTON_TERTIARY
-        )) != 0
+                MotionEvent.BUTTON_SECONDARY or
+                MotionEvent.BUTTON_STYLUS_SECONDARY or
+                MotionEvent.BUTTON_TERTIARY
+            )) != 0
         val isHardwareLasso = isStylusButton && (
             barrelButtonLassoMode ||
                 ((buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0 &&
-                 (buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) == 0)
-        )
+                    (buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) == 0)
+            )
         val buttonErase = isStylusButton && !isHardwareLasso
         if (buttonErase) lastEraserButtonMs = event.eventTime
         val buttonRecentlyHeld = lastEraserButtonMs != 0L && !isHardwareLasso &&

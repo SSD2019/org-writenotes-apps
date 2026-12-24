@@ -325,8 +325,18 @@ internal fun ConnectionDot(state: ConnectionState, size: Dp) {
             ConnectionState.ERROR -> {
                 drawCircle(Color.Black, radius = r - stroke.width / 2f, style = stroke)
                 val k = r * 0.45f
-                drawLine(Color.Black, center.copy(x = center.x - k, y = center.y - k), center.copy(x = center.x + k, y = center.y + k), strokeWidth = stroke.width * 0.8f)
-                drawLine(Color.Black, center.copy(x = center.x - k, y = center.y + k), center.copy(x = center.x + k, y = center.y - k), strokeWidth = stroke.width * 0.8f)
+                drawLine(
+                    Color.Black,
+                    center.copy(x = center.x - k, y = center.y - k),
+                    center.copy(x = center.x + k, y = center.y + k),
+                    strokeWidth = stroke.width * 0.8f
+                )
+                drawLine(
+                    Color.Black,
+                    center.copy(x = center.x - k, y = center.y + k),
+                    center.copy(x = center.x + k, y = center.y - k),
+                    strokeWidth = stroke.width * 0.8f
+                )
             }
             else -> drawCircle(Color.Black, radius = r - stroke.width / 2f, style = stroke)
         }

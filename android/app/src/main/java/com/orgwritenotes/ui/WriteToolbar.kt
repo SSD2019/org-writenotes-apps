@@ -28,7 +28,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -39,7 +38,6 @@ import androidx.compose.ui.unit.sp
 import com.orgwritenotes.ink.OnyxEInkBridge
 import com.orgwritenotes.ink.StylusToolMode
 import com.orgwritenotes.ink.WriteCanvasBlockView
-import com.orgwritenotes.ink.WriteNativeBridge
 import com.orgwritenotes.ink.WritePageSetupState
 import com.orgwritenotes.ink.WritePenTip
 import kotlin.math.roundToInt
@@ -1456,7 +1454,6 @@ internal fun SelectionActionPill(
             .padding(horizontal = 8.dp, vertical = 5.dp)
     )
 }
-
 
 @Composable
 internal fun WriteMainToolButton(

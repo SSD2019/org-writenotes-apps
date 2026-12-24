@@ -24,16 +24,21 @@ class ChoreographerWatchdog {
     private val main = Handler(Looper.getMainLooper())
     private var thread: HandlerThread? = null
     private var worker: Handler? = null
+
     @Volatile private var choreographer: Choreographer? = null
 
     @Volatile private var running = false
+
     @Volatile private var touchActive = false
+
     @Volatile private var settleUntilUptimeMs = 0L
     private val ticksScheduled = AtomicBoolean(false)
     private val mainProbeInFlight = AtomicBoolean(false)
 
     @Volatile private var lastMainMs = 0L
+
     @Volatile private var lastAckMs = 0L
+
     @Volatile private var lastRecoveryMs = 0L
 
     // Accessed exclusively on the main thread:

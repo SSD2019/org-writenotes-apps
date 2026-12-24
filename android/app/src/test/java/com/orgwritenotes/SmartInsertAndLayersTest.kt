@@ -103,7 +103,7 @@ class SketchMergeRulelineAndHeightTest {
                 <g class="ruleline customruling">
                   <rect class="pagerect" x="0" y="0" width="$w" height="$h" />
                   <path id="r_1" d="$rulePathD" stroke-opacity="0.35" />
-                  <g class="dots-band"><path id="r_2" d="${rulePathD} Z" stroke-opacity="0.35" /></g>
+                  <g class="dots-band"><path id="r_2" d="$rulePathD Z" stroke-opacity="0.35" /></g>
                 </g>
                 $userStroke
               </g>

@@ -305,250 +305,250 @@ internal fun HybridNodeEditorPane(
                     }
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
-            if (snapshot.header.breadcrumbs.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(bottom = 6.dp)
-                ) {
-                    Text(
-                        text = "↑ ${snapshot.header.breadcrumbs.joinToString(" › ")}",
-                        color = if (isEInk) Color.Black else Color(0xFF38BDF8),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                            .then(if (isEInk) Modifier.border(0.5.dp, Color.Black, RoundedCornerShape(4.dp)) else Modifier)
-                            .clickable(enabled = snapshot.header.parentNodeId != null) {
-                                snapshot.header.parentNodeId?.let { syncClient.fetchNode(it) }
-                            }
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (!isPinned) {
+                if (snapshot.header.breadcrumbs.isNotEmpty()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF334155))
-                            .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(8.dp)) else Modifier)
-                            .clickable { onOpenRecentNodes() }
-                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp)
                     ) {
-                        WriteSvgIcon(asset = WriteIconAsset.MENU, tint = if (isEInk) Color.Black else Color(0xFF38BDF8), size = 15.dp)
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Nodes",
-                            color = if (isEInk) Color.Black else Color(0xFFE2E8F0),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        ConnectionDot(state = connectionState, size = 7.dp)
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                }
-
-                Box(modifier = Modifier.clickable { syncClient.cycleTodoState(snapshot) }) {
-                    val kw = snapshot.header.todoKeyword
-                    if (kw != null) {
-                        TodoBadge(keyword = kw)
-                    } else {
-                        Text(
-                            text = "+ TODO",
-                            color = if (isEInk) Color.Black else Color(0xFF94A3B8),
+                            text = "↑ ${snapshot.header.breadcrumbs.joinToString(" › ")}",
+                            color = if (isEInk) Color.Black else Color(0xFF38BDF8),
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(4.dp))
                                 .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                                .border(1.dp, if (isEInk) Color.Black else Color(0xFF334155), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .then(if (isEInk) Modifier.border(0.5.dp, Color.Black, RoundedCornerShape(4.dp)) else Modifier)
+                                .clickable(enabled = snapshot.header.parentNodeId != null) {
+                                    snapshot.header.parentNodeId?.let { syncClient.fetchNode(it) }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(10.dp))
 
-                Text(
-                    text = "[#${snapshot.header.priority ?: "B"}]",
-                    color = if (isEInk) Color.Black else Color(0xFFF59E0B),
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { syncClient.cyclePriority(snapshot) }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                if (isEditingTitle) {
-                    OutlinedTextField(
-                        value = editedTitle,
-                        onValueChange = { editedTitle = it },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = {
-                        syncClient.updateHeader(snapshot.nodeId, title = editedTitle.trim())
-                        isEditingTitle = false
-                    }) {
-                        Text("Save")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (!isPinned) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF334155))
+                                .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(8.dp)) else Modifier)
+                                .clickable { onOpenRecentNodes() }
+                                .padding(horizontal = 9.dp, vertical = 6.dp)
+                        ) {
+                            WriteSvgIcon(asset = WriteIconAsset.MENU, tint = if (isEInk) Color.Black else Color(0xFF38BDF8), size = 15.dp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Nodes",
+                                color = if (isEInk) Color.Black else Color(0xFFE2E8F0),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            ConnectionDot(state = connectionState, size = 7.dp)
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
                     }
-                } else {
-                    Text(
-                        text = snapshot.header.title,
-                        color = if (isEInk) Color.Black else Color(0xFFF8FAFC),
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { isEditingTitle = true }
-                    )
-                }
 
-                snapshot.header.checkboxProgress?.let { prog ->
-                    Text(
-                        text = "[$prog]",
-                        color = if (isEInk) Color.Black else Color(0xFF38BDF8),
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp)
-                    )
-                }
-
-                TextButton(onClick = { showPropertiesDrawer = !showPropertiesDrawer }) {
-                    Text(
-                        text = if (showPropertiesDrawer) "▾ :PROPERTIES:" else "▸ :PROPERTIES:",
-                        color = if (isEInk) Color.Black else Color(0xFF94A3B8),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
-                    )
-                }
-            }
-
-            // Interactive Planning & Tags Chips Row (Scheduled, Deadline, Tags)
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                val schedLabel = snapshot.header.scheduled?.let { "📅 Sched: $it" } ?: "📅 + Schedule"
-                Text(
-                    text = schedLabel,
-                    color = if (isEInk) Color.Black else (if (snapshot.header.scheduled != null) Color(0xFF38BDF8) else Color(0xFF64748B)),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                        .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
-                        .clickable { showPlanningDialog = "scheduled" }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-
-                val deadlLabel = snapshot.header.deadline?.let { "⏰ Due: $it" } ?: "⏰ + Deadline"
-                Text(
-                    text = deadlLabel,
-                    color = if (isEInk) Color.Black else (if (snapshot.header.deadline != null) Color(0xFFF87171) else Color(0xFF64748B)),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                        .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
-                        .clickable { showPlanningDialog = "deadline" }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-
-                val tagsLabel = if (snapshot.header.tags.isNotEmpty()) {
-                    ":${snapshot.header.tags.joinToString(":")}:"
-                } else {
-                    "🏷 + Tags"
-                }
-                Text(
-                    text = tagsLabel,
-                    color = if (isEInk) Color.Black else (if (snapshot.header.tags.isNotEmpty()) Color(0xFFA78BFA) else Color(0xFF64748B)),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                        .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
-                        .clickable { showPlanningDialog = "tags" }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-
-                val effortValue = snapshot.header.effort
-                val effortLabel = if (effortValue != null) "⏳ $effortValue" else "+ Effort"
-                Text(
-                    text = effortLabel,
-                    color = if (isEInk) Color.Black else (if (effortValue != null) Color(0xFF38BDF8) else Color(0xFF64748B)),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                        .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
-                        .clickable { effortDialogMode = "edit" }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-
-                ClockChip(
-                    nodeId = snapshot.nodeId,
-                    clockedIn = snapshot.header.clockedIn,
-                    clockedMinutes = snapshot.header.clockedMinutes,
-                    isEInk = isEInk,
-                    onToggle = {
-                        if (snapshot.header.clockedIn) {
-                            syncClient.clockOut(snapshot.nodeId)
-                        } else if (snapshot.header.effort == null) {
-                            effortDialogMode = "clockIn"
+                    Box(modifier = Modifier.clickable { syncClient.cycleTodoState(snapshot) }) {
+                        val kw = snapshot.header.todoKeyword
+                        if (kw != null) {
+                            TodoBadge(keyword = kw)
                         } else {
-                            syncClient.clockIn(snapshot.nodeId)
+                            Text(
+                                text = "+ TODO",
+                                color = if (isEInk) Color.Black else Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                                    .border(1.dp, if (isEInk) Color.Black else Color(0xFF334155), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
                     }
-                )
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Text(
+                        text = "[#${snapshot.header.priority ?: "B"}]",
+                        color = if (isEInk) Color.Black else Color(0xFFF59E0B),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { syncClient.cyclePriority(snapshot) }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    if (isEditingTitle) {
+                        OutlinedTextField(
+                            value = editedTitle,
+                            onValueChange = { editedTitle = it },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            syncClient.updateHeader(snapshot.nodeId, title = editedTitle.trim())
+                            isEditingTitle = false
+                        }) {
+                            Text("Save")
+                        }
+                    } else {
+                        Text(
+                            text = snapshot.header.title,
+                            color = if (isEInk) Color.Black else Color(0xFFF8FAFC),
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { isEditingTitle = true }
+                        )
+                    }
+
+                    snapshot.header.checkboxProgress?.let { prog ->
+                        Text(
+                            text = "[$prog]",
+                            color = if (isEInk) Color.Black else Color(0xFF38BDF8),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                        )
+                    }
+
+                    TextButton(onClick = { showPropertiesDrawer = !showPropertiesDrawer }) {
+                        Text(
+                            text = if (showPropertiesDrawer) "▾ :PROPERTIES:" else "▸ :PROPERTIES:",
+                            color = if (isEInk) Color.Black else Color(0xFF94A3B8),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                // Interactive Planning & Tags Chips Row (Scheduled, Deadline, Tags)
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val schedLabel = snapshot.header.scheduled?.let { "📅 Sched: $it" } ?: "📅 + Schedule"
+                    Text(
+                        text = schedLabel,
+                        color = if (isEInk) Color.Black else (if (snapshot.header.scheduled != null) Color(0xFF38BDF8) else Color(0xFF64748B)),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                            .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable { showPlanningDialog = "scheduled" }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+
+                    val deadlLabel = snapshot.header.deadline?.let { "⏰ Due: $it" } ?: "⏰ + Deadline"
+                    Text(
+                        text = deadlLabel,
+                        color = if (isEInk) Color.Black else (if (snapshot.header.deadline != null) Color(0xFFF87171) else Color(0xFF64748B)),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                            .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable { showPlanningDialog = "deadline" }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+
+                    val tagsLabel = if (snapshot.header.tags.isNotEmpty()) {
+                        ":${snapshot.header.tags.joinToString(":")}:"
+                    } else {
+                        "🏷 + Tags"
+                    }
+                    Text(
+                        text = tagsLabel,
+                        color = if (isEInk) Color.Black else (if (snapshot.header.tags.isNotEmpty()) Color(0xFFA78BFA) else Color(0xFF64748B)),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                            .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable { showPlanningDialog = "tags" }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+
+                    val effortValue = snapshot.header.effort
+                    val effortLabel = if (effortValue != null) "⏳ $effortValue" else "+ Effort"
+                    Text(
+                        text = effortLabel,
+                        color = if (isEInk) Color.Black else (if (effortValue != null) Color(0xFF38BDF8) else Color(0xFF64748B)),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                            .then(if (isEInk) Modifier.border(1.dp, Color.Black, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable { effortDialogMode = "edit" }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+
+                    ClockChip(
+                        nodeId = snapshot.nodeId,
+                        clockedIn = snapshot.header.clockedIn,
+                        clockedMinutes = snapshot.header.clockedMinutes,
+                        isEInk = isEInk,
+                        onToggle = {
+                            if (snapshot.header.clockedIn) {
+                                syncClient.clockOut(snapshot.nodeId)
+                            } else if (snapshot.header.effort == null) {
+                                effortDialogMode = "clockIn"
+                            } else {
+                                syncClient.clockIn(snapshot.nodeId)
+                            }
+                        }
+                    )
+                }
+
+                if (showPropertiesDrawer) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    PropertiesDrawerPanel(
+                        nodeId = snapshot.nodeId,
+                        properties = snapshot.header.properties,
+                        scheduled = snapshot.header.scheduled,
+                        deadline = snapshot.header.deadline,
+                        onSaveProperty = { k, v -> syncClient.setProperty(snapshot.nodeId, k, v) }
+                    )
+                }
             }
 
-            if (showPropertiesDrawer) {
-                Spacer(modifier = Modifier.height(10.dp))
-                PropertiesDrawerPanel(
-                    nodeId = snapshot.nodeId,
-                    properties = snapshot.header.properties,
-                    scheduled = snapshot.header.scheduled,
-                    deadline = snapshot.header.deadline,
-                    onSaveProperty = { k, v -> syncClient.setProperty(snapshot.nodeId, k, v) }
-                )
-            }
+            SketchInsertionPopupMenu(
+                expanded = showHeaderMenu,
+                onDismissRequest = { showHeaderMenu = false },
+                offset = headerMenuOffset,
+                belowLabel = "＋ Add Sketch Below Heading",
+                onInsertBelow = {
+                    syncClient.insertInkBlock(snapshot.nodeId, afterLine = 0)
+                },
+                onInsertParagraphBelow = {
+                    syncClient.insertParagraphBlock(snapshot.nodeId, afterLine = 0)
+                },
+                onInsertChecklistBelow = {
+                    syncClient.insertChecklistBlock(snapshot.nodeId, afterLine = 0)
+                }
+            )
         }
-
-        SketchInsertionPopupMenu(
-            expanded = showHeaderMenu,
-            onDismissRequest = { showHeaderMenu = false },
-            offset = headerMenuOffset,
-            belowLabel = "＋ Add Sketch Below Heading",
-            onInsertBelow = {
-                syncClient.insertInkBlock(snapshot.nodeId, afterLine = 0)
-            },
-            onInsertParagraphBelow = {
-                syncClient.insertParagraphBlock(snapshot.nodeId, afterLine = 0)
-            },
-            onInsertChecklistBelow = {
-                syncClient.insertChecklistBlock(snapshot.nodeId, afterLine = 0)
-            }
-        )
-    }
 
         // ====================================================================
         // Shared Auto-Hiding Stylus Labs Write Toolbar for Active / Last-Selected Drawing

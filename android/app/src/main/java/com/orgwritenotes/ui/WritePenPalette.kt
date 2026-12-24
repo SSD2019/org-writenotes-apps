@@ -93,7 +93,7 @@ internal val WRITE_COLOR_PALETTE = if (OnyxEInkBridge.isEInkDevice) {
         0xFFDC2626.toInt(), // Write Red
         0xFF15803D.toInt(), // Write Green
         0xFFD97706.toInt(), // Amber / Orange
-        0xFF7E22CE.toInt()  // Purple
+        0xFF7E22CE.toInt() // Purple
     )
 } else {
     listOf(
@@ -105,7 +105,7 @@ internal val WRITE_COLOR_PALETTE = if (OnyxEInkBridge.isEInkDevice) {
         0xFF7E22CE.toInt(), // Purple
         0xFF0E7490.toInt(), // Cyan / Teal
         0xFF64748B.toInt(), // Gray
-        0xFFFFFFFF.toInt()  // White
+        0xFFFFFFFF.toInt() // White
     )
 }
 

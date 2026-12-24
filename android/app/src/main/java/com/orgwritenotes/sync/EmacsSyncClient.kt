@@ -134,6 +134,7 @@ class EmacsSyncClient(
 ) {
     private val appContext: Context? = context?.let { runCatching { it.applicationContext }.getOrDefault(it) }
     private val cacheDir: File? = appContext?.filesDir?.let { File(it, "org_writenotes_cache").apply { mkdirs() } }
+
     /** D3: Durable cache (snapshots, summaries, known etags, offline queue). Null only in context-less unit tests. */
     private val store: OfflinePersistence? = appContext?.let { OfflineStore(it) }
 
@@ -182,7 +183,9 @@ class EmacsSyncClient(
         .build()
 
     @Volatile private var webSocket: WebSocket? = null
+
     @Volatile private var sessionEstablished = false
+
     @Volatile private var authFailed = false
 
     private val rpcIdGenerator = AtomicInteger(1)
@@ -190,6 +193,7 @@ class EmacsSyncClient(
     private val pendingErrorCallbacks = ConcurrentHashMap<Int, (Int, String) -> Unit>()
     private val pendingMethods = ConcurrentHashMap<Int, String>()
     private val pendingSentAtMs = ConcurrentHashMap<Int, Long>()
+
     @Volatile private var rpcTimeoutReaperJob: Job? = null
 
     /** Bumped per connection attempt so callbacks from a cancelled socket cannot touch newer state. */
@@ -228,8 +232,11 @@ class EmacsSyncClient(
 
     // --- Auto-reconnect with backoff (D5: paused while app is backgrounded or after auth failure) ---
     @Volatile private var lastConnectArgs: Triple<String, Boolean, String?>? = null
+
     @Volatile private var reconnectJob: Job? = null
+
     @Volatile private var reconnectAttempt = 0
+
     @Volatile var reconnectPaused: Boolean = false
         set(value) {
             field = value
@@ -319,6 +326,7 @@ class EmacsSyncClient(
     private val _searchNodes = MutableStateFlow<List<OrgNodeSummary>>(emptyList())
     val searchNodes: StateFlow<List<OrgNodeSummary>> = _searchNodes
     private val _paletteSearchNodes = MutableStateFlow<List<OrgNodeSummary>>(emptyList())
+
     /** Command-palette search results, kept apart from the sidebar Search tab's list. */
     val paletteSearchNodes: StateFlow<List<OrgNodeSummary>> = _paletteSearchNodes
 
@@ -1668,6 +1676,7 @@ class EmacsSyncClient(
 
     // --- A3 / A7: etag tracking & conflict surfacing -------------------------
     private val _conflictedFiles = MutableStateFlow<Set<String>>(emptySet())
+
     /** Files whose last commit conflicted; Emacs saved our copy as `*.conflict-*.svgz`. */
     val conflictedFiles: StateFlow<Set<String>> = _conflictedFiles
 
@@ -1678,11 +1687,13 @@ class EmacsSyncClient(
     data class PresenceClient(val id: String, val name: String, val nodeId: String?)
 
     private val _presence = MutableStateFlow<List<PresenceClient>>(emptyList())
+
     /** Every client currently connected to the Emacs server, including this one. */
     val presence: StateFlow<List<PresenceClient>> = _presence
 
     // --- D4: large-sketch warning (based on committed size; strokes dominate the payload) ---
     private val _largeSketches = MutableStateFlow<Set<String>>(emptySet())
+
     /** Sketches whose committed `.svgz` exceeds [LARGE_SKETCH_BASE64_CHARS]; the UI warns about these. */
     val largeSketches: StateFlow<Set<String>> = _largeSketches
 
@@ -1957,6 +1968,7 @@ class EmacsSyncClient(
     )
 
     private val _sketchReloads = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 4)
+
     /** (fileName, svgzBase64) to load into open canvases after Emacs replaced the sketch (conflict resolution). */
     val sketchReloads: SharedFlow<Pair<String, String>> = _sketchReloads
 

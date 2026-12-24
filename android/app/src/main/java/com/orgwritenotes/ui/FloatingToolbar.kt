@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orgwritenotes.ink.OnyxEInkBridge
-import kotlin.math.roundToInt
 
 private val FLOAT_MAX_WIDTH = 760.dp
 private val COLLAPSED_SIZE = 48.dp

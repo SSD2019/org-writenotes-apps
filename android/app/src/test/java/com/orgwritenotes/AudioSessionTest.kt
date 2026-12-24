@@ -18,4 +18,3 @@ class AudioSessionTest {
         assertEquals(0L, s.previousStroke(500))
     }
 }
-

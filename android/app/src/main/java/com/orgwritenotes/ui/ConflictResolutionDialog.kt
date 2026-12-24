@@ -230,8 +230,12 @@ internal fun ConflictResolutionDialog(
                             CompareMode.OVERLAY -> Column {
                                 Text("Emacs underneath, tablet on top at half opacity", color = fg, fontSize = 12.sp)
                                 Box(modifier = Modifier.fillMaxWidth().border(1.dp, if (isEInk) Color.Black else Color(0xFF334155))) {
-                                    l.emacs.bitmap?.let { Image(it.asImageBitmap(), null, contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth()) }
-                                    l.tablet.bitmap?.let { Image(it.asImageBitmap(), null, alpha = 0.5f, contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth()) }
+                                    l.emacs.bitmap?.let {
+                                        Image(it.asImageBitmap(), null, contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth())
+                                    }
+                                    l.tablet.bitmap?.let {
+                                        Image(it.asImageBitmap(), null, alpha = 0.5f, contentScale = ContentScale.FillWidth, modifier = Modifier.fillMaxWidth())
+                                    }
                                 }
                             }
                             CompareMode.FLIP -> {

@@ -16,7 +16,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -355,7 +354,7 @@ fun WritePageSetupModal(
 
                 // 3. Spacing & Margin Fine Controls
                 Text(
-                    text = "Spacing & Margins: X=${xRuling}px • Y=${yRuling}px • Left Margin=${marginLeft}px • Page=${width}×${height}",
+                    text = "Spacing & Margins: X=${xRuling}px • Y=${yRuling}px • Left Margin=${marginLeft}px • Page=$width×$height",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (isEInk) Color.Black else Color(0xFF64748B)

@@ -81,137 +81,137 @@ internal fun ChecklistBlockCard(
         ) {
             block.items.forEach { item ->
                 key(item.line) {
-                val checked = item.state == ChecklistState.CHECKED
-                val isPartial = item.state == ChecklistState.PARTIAL
-                var showItemMenu by remember(item.line) { mutableStateOf(false) }
-                var itemMenuOffset by remember(item.line) { mutableStateOf(DpOffset.Zero) }
+                    val checked = item.state == ChecklistState.CHECKED
+                    val isPartial = item.state == ChecklistState.PARTIAL
+                    var showItemMenu by remember(item.line) { mutableStateOf(false) }
+                    var itemMenuOffset by remember(item.line) { mutableStateOf(DpOffset.Zero) }
 
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .pointerInput(item.line, checked, isPartial) {
-                                detectTapGestures(
-                                    onTap = { onToggle(item, !checked) },
-                                    onLongPress = { offset ->
-                                        itemMenuOffset = DpOffset(
-                                            with(density) { offset.x.toDp() },
-                                            with(density) { offset.y.toDp() }
-                                        )
-                                        showItemMenu = true
-                                    }
-                                )
-                            }
-                            .padding(vertical = 4.dp, horizontal = 2.dp)
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            onCheckedChange = { onToggle(item, it) }
-                        )
-                        if (isPartial) {
-                            Text(
-                                text = "[-]",
-                                color = if (isEInk) Color.Black else Color(0xFFF59E0B),
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = item.text,
-                            color = if (isEInk) {
-                                if (checked) Color(0xFF475569) else Color.Black
-                            } else {
-                                when {
-                                    checked -> Color(0xFF94A3B8)
-                                    isPartial -> Color(0xFFFDE68A)
-                                    else -> Color(0xFFF1F5F9)
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .pointerInput(item.line, checked, isPartial) {
+                                    detectTapGestures(
+                                        onTap = { onToggle(item, !checked) },
+                                        onLongPress = { offset ->
+                                            itemMenuOffset = DpOffset(
+                                                with(density) { offset.x.toDp() },
+                                                with(density) { offset.y.toDp() }
+                                            )
+                                            showItemMenu = true
+                                        }
+                                    )
                                 }
-                            },
-                            textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
-                            fontSize = 15.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = { showItemMenu = true },
-                            modifier = Modifier.size(28.dp)
+                                .padding(vertical = 4.dp, horizontal = 2.dp)
                         ) {
-                            Text("⋯", color = if (isEInk) Color.Black else Color(0xFF64748B), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { onToggle(item, it) }
+                            )
+                            if (isPartial) {
+                                Text(
+                                    text = "[-]",
+                                    color = if (isEInk) Color.Black else Color(0xFFF59E0B),
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = item.text,
+                                color = if (isEInk) {
+                                    if (checked) Color(0xFF475569) else Color.Black
+                                } else {
+                                    when {
+                                        checked -> Color(0xFF94A3B8)
+                                        isPartial -> Color(0xFFFDE68A)
+                                        else -> Color(0xFFF1F5F9)
+                                    }
+                                },
+                                textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                                fontSize = 15.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { showItemMenu = true },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Text("⋯", color = if (isEInk) Color.Black else Color(0xFF64748B), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showItemMenu,
+                            onDismissRequest = { showItemMenu = false },
+                            offset = itemMenuOffset,
+                            modifier = Modifier
+                                .background(if (isEInk) Color.White else Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                                .border(1.dp, if (isEInk) Color.Black else Color(0xFF38BDF8).copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("✎ Edit Item Text", color = if (isEInk) Color.Black else Color(0xFFF1F5F9), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    editingItem = item
+                                    editingItemText = item.text
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("[-] Set Partial / In-Progress", color = if (isEInk) Color.Black else Color(0xFFF59E0B), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onSetPartial(item)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("→ Indent Item", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onUpdateItem(item, null, 2, 0)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("← Outdent Item", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onUpdateItem(item, null, -2, 0)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("↑ Move Item Up", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onUpdateItem(item, null, 0, -1)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("↓ Move Item Down", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onUpdateItem(item, null, 0, 1)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("＋ Add Sketch Below Item", color = if (isEInk) Color.Black else Color(0xFF38BDF8), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onInsertSketchAfterItem(item)
+                                }
+                            )
+                            HorizontalDivider(color = if (isEInk) Color.Black else Color(0xFF334155))
+                            DropdownMenuItem(
+                                text = { Text("✕ Delete Checklist Item", color = if (isEInk) Color.Black else Color(0xFFEF4444), fontSize = 13.sp) },
+                                onClick = {
+                                    showItemMenu = false
+                                    onDeleteItem(item)
+                                }
+                            )
                         }
                     }
-
-                    DropdownMenu(
-                        expanded = showItemMenu,
-                        onDismissRequest = { showItemMenu = false },
-                        offset = itemMenuOffset,
-                        modifier = Modifier
-                            .background(if (isEInk) Color.White else Color(0xFF0F172A), RoundedCornerShape(8.dp))
-                            .border(1.dp, if (isEInk) Color.Black else Color(0xFF38BDF8).copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("✎ Edit Item Text", color = if (isEInk) Color.Black else Color(0xFFF1F5F9), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                editingItem = item
-                                editingItemText = item.text
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("[-] Set Partial / In-Progress", color = if (isEInk) Color.Black else Color(0xFFF59E0B), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onSetPartial(item)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("→ Indent Item", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onUpdateItem(item, null, 2, 0)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("← Outdent Item", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onUpdateItem(item, null, -2, 0)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("↑ Move Item Up", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onUpdateItem(item, null, 0, -1)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("↓ Move Item Down", color = if (isEInk) Color.Black else Color(0xFFCBD5E1), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onUpdateItem(item, null, 0, 1)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("＋ Add Sketch Below Item", color = if (isEInk) Color.Black else Color(0xFF38BDF8), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onInsertSketchAfterItem(item)
-                            }
-                        )
-                        HorizontalDivider(color = if (isEInk) Color.Black else Color(0xFF334155))
-                        DropdownMenuItem(
-                            text = { Text("✕ Delete Checklist Item", color = if (isEInk) Color.Black else Color(0xFFEF4444), fontSize = 13.sp) },
-                            onClick = {
-                                showItemMenu = false
-                                onDeleteItem(item)
-                            }
-                        )
-                    }
-                }
                 }
             }
 
@@ -611,307 +611,307 @@ internal fun InkCanvasBlockCard(
                 .border(borderWidth, borderColor, RoundedCornerShape(10.dp))
                 .background(if (isEInk) Color.White else Color(0xFF0F172A))
         ) {
-        BoxWithConstraints(
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            val aspectRatio = canvasHeightPx.toFloat() / canvasWidthPx.coerceAtLeast(1).toFloat()
-            val fittedHeightDp = (maxWidth * aspectRatio).coerceAtLeast(80.dp)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(fittedHeightDp)
+            BoxWithConstraints(
+                modifier = Modifier.fillMaxWidth()
             ) {
-                // Embedded Stylus Labs Write C++ Canvas View
-                key(block.blockId, block.fileName) {
-                    AndroidView(
-                        factory = { ctx ->
-                            WriteCanvasBlockView(
-                                context = ctx,
-                                initialWidth = canvasWidthPx,
-                                initialHeight = canvasHeightPx,
-                                xRuling = block.xRuling,
-                                yRuling = block.yRuling,
-                                isZoomedMode = false,
-                                onCanvasActivated = {
-                                    canvasViewRef?.let { latestOnActivateDrawing(it) }
-                                },
-                                onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
-                                    com.orgwritenotes.ink.AudioSketchRecorder.noteStroke(latestFileName)
-                                    latestSyncClient.streamStrokeAndScheduleCommit(
-                                        nodeId = latestNodeId,
-                                        fileName = latestFileName,
-                                        pathXml = pathXml,
-                                        canvasWidth = w,
-                                        canvasHeight = h,
-                                        exportSvgzBase64Provider = exportSvgzBase64
-                                    )
-                                },
-                                onHeightExpanded = { newHeight ->
-                                    canvasHeightPx = newHeight.coerceAtLeast(100)
-                                },
-                                onSelectionChanged = { sel ->
-                                    localSelection = sel
-                                    canvasViewRef?.let { view ->
-                                        latestOnActiveStateUpdated(
-                                            view.canUndoNow(),
-                                            view.canRedoNow(),
-                                            view.queryPageSetupState(),
-                                            sel
-                                        )
-                                    }
-                                },
-                                onViewportChanged = { _, undoAvail, redoAvail, setup ->
-                                    if (setup.width > 0 && setup.width != canvasWidthPx) {
-                                        canvasWidthPx = setup.width
-                                    }
-                                    if (setup.height > 0 && setup.height != canvasHeightPx) {
-                                        canvasHeightPx = setup.height
-                                    }
-                                    latestOnActiveStateUpdated(undoAvail, redoAvail, setup, localSelection)
-                                },
-                                onFlushPendingChanges = { w, h, b64 ->
-                                    latestSyncClient.flushPendingInkCommit(
-                                        nodeId = latestNodeId,
-                                        fileName = latestFileName,
-                                        canvasWidth = w,
-                                        canvasHeight = h,
-                                        svgzBase64 = b64
-                                    )
-                                },
-                                onLaserPoint = { lx, ly ->
-                                    latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
-                                },
-                                onEditGesture = { active -> latestSyncClient.setLocalEditActive(latestFileName, active) }
-                            ).apply {
-                                setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                                loadFromBase64Svgz(block.svgzBase64)
-                                lastLoadedSvgzBase64 = block.svgzBase64
-                                configureTool(
-                                    activeMode,
-                                    selectedColor,
-                                    selectedWidth,
-                                    selectedPenTip,
-                                    pressureEnabled,
-                                    snapToGrid,
-                                    lineDrawing,
-                                    chiselAngle
-                                )
-                                canvasViewRef = this
-                                latestOnRegisterView(this)
-                            }
-                        },
-                        update = { view ->
-                            latestOnRegisterView(view)
-                            view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
-                            if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
-                                lastLoadedSvgzBase64 = block.svgzBase64
-                                if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
-                                    view.loadFromBase64Svgz(block.svgzBase64)
-                                }
-                            }
-                            if (view.canvasWidthPx > 0 && view.canvasWidthPx != canvasWidthPx) {
-                                canvasWidthPx = view.canvasWidthPx
-                            }
-                            if (view.canvasHeightPx > 0 && view.canvasHeightPx != canvasHeightPx) {
-                                canvasHeightPx = view.canvasHeightPx
-                            }
-                        },
-                        onRelease = { view -> latestOnUnregisterView(view) },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                // Subtle corner badge on the paper sheet (shows active indicator + 1-tap full-screen zoom)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                val aspectRatio = canvasHeightPx.toFloat() / canvasWidthPx.coerceAtLeast(1).toFloat()
+                val fittedHeightDp = (maxWidth * aspectRatio).coerceAtLeast(80.dp)
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (isEInk) Color.White else (if (isActiveDrawing) Color(0xCC0F172A) else Color(0x991E293B)))
-                        .border(
-                            1.dp,
-                            if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF475569)),
-                            RoundedCornerShape(6.dp)
+                        .fillMaxWidth()
+                        .height(fittedHeightDp)
+                ) {
+                    // Embedded Stylus Labs Write C++ Canvas View
+                    key(block.blockId, block.fileName) {
+                        AndroidView(
+                            factory = { ctx ->
+                                WriteCanvasBlockView(
+                                    context = ctx,
+                                    initialWidth = canvasWidthPx,
+                                    initialHeight = canvasHeightPx,
+                                    xRuling = block.xRuling,
+                                    yRuling = block.yRuling,
+                                    isZoomedMode = false,
+                                    onCanvasActivated = {
+                                        canvasViewRef?.let { latestOnActivateDrawing(it) }
+                                    },
+                                    onStrokeCommitted = { pathXml, w, h, exportSvgzBase64 ->
+                                        com.orgwritenotes.ink.AudioSketchRecorder.noteStroke(latestFileName)
+                                        latestSyncClient.streamStrokeAndScheduleCommit(
+                                            nodeId = latestNodeId,
+                                            fileName = latestFileName,
+                                            pathXml = pathXml,
+                                            canvasWidth = w,
+                                            canvasHeight = h,
+                                            exportSvgzBase64Provider = exportSvgzBase64
+                                        )
+                                    },
+                                    onHeightExpanded = { newHeight ->
+                                        canvasHeightPx = newHeight.coerceAtLeast(100)
+                                    },
+                                    onSelectionChanged = { sel ->
+                                        localSelection = sel
+                                        canvasViewRef?.let { view ->
+                                            latestOnActiveStateUpdated(
+                                                view.canUndoNow(),
+                                                view.canRedoNow(),
+                                                view.queryPageSetupState(),
+                                                sel
+                                            )
+                                        }
+                                    },
+                                    onViewportChanged = { _, undoAvail, redoAvail, setup ->
+                                        if (setup.width > 0 && setup.width != canvasWidthPx) {
+                                            canvasWidthPx = setup.width
+                                        }
+                                        if (setup.height > 0 && setup.height != canvasHeightPx) {
+                                            canvasHeightPx = setup.height
+                                        }
+                                        latestOnActiveStateUpdated(undoAvail, redoAvail, setup, localSelection)
+                                    },
+                                    onFlushPendingChanges = { w, h, b64 ->
+                                        latestSyncClient.flushPendingInkCommit(
+                                            nodeId = latestNodeId,
+                                            fileName = latestFileName,
+                                            canvasWidth = w,
+                                            canvasHeight = h,
+                                            svgzBase64 = b64
+                                        )
+                                    },
+                                    onLaserPoint = { lx, ly ->
+                                        latestSyncClient.sendLaserPoint(latestNodeId, latestFileName, lx, ly)
+                                    },
+                                    onEditGesture = { active -> latestSyncClient.setLocalEditActive(latestFileName, active) }
+                                ).apply {
+                                    setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                                    loadFromBase64Svgz(block.svgzBase64)
+                                    lastLoadedSvgzBase64 = block.svgzBase64
+                                    configureTool(
+                                        activeMode,
+                                        selectedColor,
+                                        selectedWidth,
+                                        selectedPenTip,
+                                        pressureEnabled,
+                                        snapToGrid,
+                                        lineDrawing,
+                                        chiselAngle
+                                    )
+                                    canvasViewRef = this
+                                    latestOnRegisterView(this)
+                                }
+                            },
+                            update = { view ->
+                                latestOnRegisterView(view)
+                                view.setAdaptiveTheme(effectiveDark, bgArgb, fgArgb)
+                                if (block.svgzBase64 != lastLoadedSvgzBase64 && !block.svgzBase64.isNullOrEmpty()) {
+                                    lastLoadedSvgzBase64 = block.svgzBase64
+                                    if (block.svgzBase64 != view.lastSyncedSvgzBase64) {
+                                        view.loadFromBase64Svgz(block.svgzBase64)
+                                    }
+                                }
+                                if (view.canvasWidthPx > 0 && view.canvasWidthPx != canvasWidthPx) {
+                                    canvasWidthPx = view.canvasWidthPx
+                                }
+                                if (view.canvasHeightPx > 0 && view.canvasHeightPx != canvasHeightPx) {
+                                    canvasHeightPx = view.canvasHeightPx
+                                }
+                            },
+                            onRelease = { view -> latestOnUnregisterView(view) },
+                            modifier = Modifier.fillMaxSize()
                         )
-                        .pointerInput(block.blockId) {
-                            detectTapGestures(
-                                onTap = {
+                    }
+
+                    // Subtle corner badge on the paper sheet (shows active indicator + 1-tap full-screen zoom)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isEInk) Color.White else (if (isActiveDrawing) Color(0xCC0F172A) else Color(0x991E293B)))
+                            .border(
+                                1.dp,
+                                if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF475569)),
+                                RoundedCornerShape(6.dp)
+                            )
+                            .pointerInput(block.blockId) {
+                                detectTapGestures(
+                                    onTap = {
+                                        canvasViewRef?.let { onActivateDrawing(it) }
+                                    },
+                                    onLongPress = { offset ->
+                                        menuOffset = DpOffset(with(density) { offset.x.toDp() }, with(density) { offset.y.toDp() })
+                                        showMenu = true
+                                    }
+                                )
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        if (isActiveDrawing) {
+                            Text(
+                                text = "●",
+                                color = if (isEInk) Color.Black else Color(0xFF38BDF8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable {
                                     canvasViewRef?.let { onActivateDrawing(it) }
-                                },
-                                onLongPress = { offset ->
-                                    menuOffset = DpOffset(with(density) { offset.x.toDp() }, with(density) { offset.y.toDp() })
-                                    showMenu = true
                                 }
                             )
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(12.dp)
+                                    .background(if (isEInk) Color.Black else Color(0xFF475569))
+                            )
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    if (isActiveDrawing) {
-                        Text(
-                            text = "●",
-                            color = if (isEInk) Color.Black else Color(0xFF38BDF8),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable {
-                                canvasViewRef?.let { onActivateDrawing(it) }
-                            }
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable {
+                                    onZoomIntoDrawing()
+                                }
+                                .padding(horizontal = 2.dp)
+                        ) {
+                            WriteSvgIcon(asset = WriteIconAsset.FULLSCREEN, tint = if (isEInk) Color.Black else Color.White, size = 12.dp)
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Zoom",
+                                color = if (isEInk) Color.Black else Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .width(1.dp)
                                 .height(12.dp)
                                 .background(if (isEInk) Color.Black else Color(0xFF475569))
                         )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { showDeleteConfirmDialog = true }
+                                .padding(horizontal = 2.dp)
+                        ) {
+                            WriteSvgIcon(asset = WriteIconAsset.DELETE, tint = if (isEInk) Color.Black else Color(0xFFF87171), size = 12.dp)
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "Delete",
+                                color = if (isEInk) Color.Black else Color(0xFFF87171),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable {
-                                onZoomIntoDrawing()
+                }
+            }
+
+            // Minimal Bottom Drag-to-Expand Handle
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(18.dp)
+                    .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
+                    .pointerInput(block.blockId) {
+                        detectVerticalDragGestures(
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                val viewW = canvasViewRef?.width?.takeIf { it > 0 } ?: canvasWidthPx
+                                val scaleToCanvas = canvasWidthPx.toFloat() / viewW.coerceAtLeast(1).toFloat()
+                                val nextDelta = dragResizeDeltaPx + (dragAmount * scaleToCanvas).toInt()
+                                val clampedTarget = (canvasHeightPx + nextDelta).coerceIn(300, 6000)
+                                dragResizeDeltaPx = clampedTarget - canvasHeightPx
+                            },
+                            onDragEnd = {
+                                if (dragResizeDeltaPx != 0) {
+                                    val targetHeight = (canvasHeightPx + dragResizeDeltaPx).coerceIn(300, 6000)
+                                    dragResizeDeltaPx = 0
+                                    canvasHeightPx = targetHeight
+                                    canvasViewRef?.resizeCanvasHeight(targetHeight)
+                                }
+                            },
+                            onDragCancel = {
+                                dragResizeDeltaPx = 0
                             }
-                            .padding(horizontal = 2.dp)
-                    ) {
-                        WriteSvgIcon(asset = WriteIconAsset.FULLSCREEN, tint = if (isEInk) Color.Black else Color.White, size = 12.dp)
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = "Zoom",
-                            color = if (isEInk) Color.Black else Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold
                         )
                     }
+            ) {
+                if (dragResizeDeltaPx != 0) {
+                    val targetHeight = (canvasHeightPx + dragResizeDeltaPx).coerceIn(300, 6000)
+                    val sign = if (dragResizeDeltaPx > 0) "+" else ""
+                    Text(
+                        text = "Height: ${targetHeight}px (${sign}${dragResizeDeltaPx}px)",
+                        color = if (isEInk) Color.Black else Color(0xFF38BDF8),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                } else {
                     Box(
                         modifier = Modifier
-                            .width(1.dp)
-                            .height(12.dp)
-                            .background(if (isEInk) Color.Black else Color(0xFF475569))
+                            .width(42.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(1.5.dp))
+                            .background(if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF475569)))
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable { showDeleteConfirmDialog = true }
-                            .padding(horizontal = 2.dp)
-                    ) {
-                        WriteSvgIcon(asset = WriteIconAsset.DELETE, tint = if (isEInk) Color.Black else Color(0xFFF87171), size = 12.dp)
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = "Delete",
-                            color = if (isEInk) Color.Black else Color(0xFFF87171),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
                 }
             }
         }
 
-        // Minimal Bottom Drag-to-Expand Handle
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(18.dp)
-                .background(if (isEInk) Color(0xFFF1F5F9) else Color(0xFF0F172A))
-                .pointerInput(block.blockId) {
-                    detectVerticalDragGestures(
-                        onVerticalDrag = { change, dragAmount ->
-                            change.consume()
-                            val viewW = canvasViewRef?.width?.takeIf { it > 0 } ?: canvasWidthPx
-                            val scaleToCanvas = canvasWidthPx.toFloat() / viewW.coerceAtLeast(1).toFloat()
-                            val nextDelta = dragResizeDeltaPx + (dragAmount * scaleToCanvas).toInt()
-                            val clampedTarget = (canvasHeightPx + nextDelta).coerceIn(300, 6000)
-                            dragResizeDeltaPx = clampedTarget - canvasHeightPx
-                        },
-                        onDragEnd = {
-                            if (dragResizeDeltaPx != 0) {
-                                val targetHeight = (canvasHeightPx + dragResizeDeltaPx).coerceIn(300, 6000)
-                                dragResizeDeltaPx = 0
-                                canvasHeightPx = targetHeight
-                                canvasViewRef?.resizeCanvasHeight(targetHeight)
-                            }
-                        },
-                        onDragCancel = {
-                            dragResizeDeltaPx = 0
-                        }
-                    )
-                }
-        ) {
-            if (dragResizeDeltaPx != 0) {
-                val targetHeight = (canvasHeightPx + dragResizeDeltaPx).coerceIn(300, 6000)
-                val sign = if (dragResizeDeltaPx > 0) "+" else ""
-                Text(
-                    text = "Height: ${targetHeight}px (${sign}${dragResizeDeltaPx}px)",
-                    color = if (isEInk) Color.Black else Color(0xFF38BDF8),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .width(42.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(1.5.dp))
-                        .background(if (isEInk) Color.Black else (if (isActiveDrawing) Color(0xFF38BDF8) else Color(0xFF475569)))
-                )
-            }
-        }
-    }
-
-    SketchInsertionPopupMenu(
-        expanded = showMenu,
-        onDismissRequest = { showMenu = false },
-        offset = menuOffset,
-        belowLabel = "＋ Add Sketch Below",
-        aboveLabel = "＋ Add Sketch Above",
-        onInsertBelow = onInsertSketchAfterBlock,
-        onInsertAbove = onInsertSketchBeforeBlock,
-        onInsertParagraphBelow = onInsertParagraphAfterBlock,
-        onInsertChecklistBelow = onInsertChecklistAfterBlock,
-        onDelete = { showDeleteConfirmDialog = true }
-    )
-
-    if (showDeleteConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirmDialog = false },
-            title = {
-                Text(
-                    text = "Delete Image?",
-                    color = if (isEInk) Color.Black else Color(0xFFF1F5F9),
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    text = "Are you sure you want to delete this canvas?\nThis will remove it from the Org note and delete the file from disk.",
-                    color = if (isEInk) Color.Black else Color(0xFF94A3B8),
-                    fontSize = 14.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirmDialog = false
-                        syncClient.deleteInkBlock(nodeId, block.fileName, block.linkText)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = if (isEInk) Color.Black else Color(0xFFDC2626))
-                ) {
-                    Text("Delete", color = Color.White, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirmDialog = false }) {
-                    Text("Cancel", color = if (isEInk) Color.Black else Color(0xFF94A3B8))
-                }
-            },
-            containerColor = if (isEInk) Color.White else Color(0xFF1E293B),
-            shape = RoundedCornerShape(12.dp)
+        SketchInsertionPopupMenu(
+            expanded = showMenu,
+            onDismissRequest = { showMenu = false },
+            offset = menuOffset,
+            belowLabel = "＋ Add Sketch Below",
+            aboveLabel = "＋ Add Sketch Above",
+            onInsertBelow = onInsertSketchAfterBlock,
+            onInsertAbove = onInsertSketchBeforeBlock,
+            onInsertParagraphBelow = onInsertParagraphAfterBlock,
+            onInsertChecklistBelow = onInsertChecklistAfterBlock,
+            onDelete = { showDeleteConfirmDialog = true }
         )
+
+        if (showDeleteConfirmDialog) {
+            AlertDialog(
+                onDismissRequest = { showDeleteConfirmDialog = false },
+                title = {
+                    Text(
+                        text = "Delete Image?",
+                        color = if (isEInk) Color.Black else Color(0xFFF1F5F9),
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Are you sure you want to delete this canvas?\nThis will remove it from the Org note and delete the file from disk.",
+                        color = if (isEInk) Color.Black else Color(0xFF94A3B8),
+                        fontSize = 14.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showDeleteConfirmDialog = false
+                            syncClient.deleteInkBlock(nodeId, block.fileName, block.linkText)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = if (isEInk) Color.Black else Color(0xFFDC2626))
+                    ) {
+                        Text("Delete", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeleteConfirmDialog = false }) {
+                        Text("Cancel", color = if (isEInk) Color.Black else Color(0xFF94A3B8))
+                    }
+                },
+                containerColor = if (isEInk) Color.White else Color(0xFF1E293B),
+                shape = RoundedCornerShape(12.dp)
+            )
+        }
     }
-}
 }
 
 @Composable

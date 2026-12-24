@@ -74,7 +74,12 @@ internal fun FocusRail(
         RailButton(label = "⌘", description = "Command palette", onClick = { ui.showCommandPalette = true })
         RailButton(label = "＋", description = "New heading", onClick = { ui.showNewNodeDialog = true })
         if (conflictCount > 0) {
-            RailButton(label = "⚠$conflictCount", description = "Resolve $conflictCount sketch conflicts", selected = true, onClick = { ui.showConflictDialog = true })
+            RailButton(
+                label = "⚠$conflictCount",
+                description = "Resolve $conflictCount sketch conflicts",
+                selected = true,
+                onClick = { ui.showConflictDialog = true }
+            )
         }
         if (rejectedCount > 0) {
             RailButton(
